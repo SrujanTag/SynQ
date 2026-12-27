@@ -1,0 +1,28 @@
+databases:
+  - name: synq-db
+    plan: free
+    databaseName: collab_editor
+    user: synq
+
+services:
+  - type: web
+    name: synq-api
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install && npm run db:init
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: synq-db
+          property: connectionString
+      - key: DATABASE_SSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CLIENT_URL
+        sync: false
+      - key: ONLINECOMPILER_API_KEY
+        sync: false
