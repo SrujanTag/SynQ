@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { checkDbHealth } from "./db.js";
+import authRouter from "./routes/auth.js";
 
 export function createApp(deps = {}) {
   const app = express();
@@ -36,6 +37,8 @@ export function createApp(deps = {}) {
       return res.status(503).json({ status: "error", db: "disconnected" });
     }
   });
+
+  app.use("/api/auth", authRouter);
 
   app.use((err, _req, res, _next) => {
     if (err?.type === "entity.too.large") {
