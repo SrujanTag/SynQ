@@ -3,6 +3,7 @@ import cors from "cors";
 import { checkDbHealth } from "./db.js";
 import authRouter from "./routes/auth.js";
 import { createRoomsRouter } from "./routes/rooms.js";
+import { createExecuteRouter } from "./routes/execute.js";
 
 export function createApp(deps = {}) {
   const app = express();
@@ -41,6 +42,13 @@ export function createApp(deps = {}) {
 
   app.use("/api/auth", authRouter);
   app.use("/api/rooms", createRoomsRouter(deps.wsHooks || null));
+  app.use(
+    "/api/execute",
+    createExecuteRouter({
+      executor: deps.executor,
+      rateLimitMax: deps.rateLimitMax,
+    })
+  );
 
   app.use((err, _req, res, _next) => {
     if (err?.type === "entity.too.large") {
