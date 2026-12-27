@@ -1,0 +1,28 @@
+{
+  "name": "synq-server",
+  "version": "1.0.0",
+  "description": "SynQ unified Express and Yjs WebSocket backend",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "nodemon index.js",
+    "start": "node index.js",
+    "db:init": "node scripts/initDb.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@y/websocket-server": "^0.1.2",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "lib0": "^0.2.104",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0",
+    "yjs": "^13.6.24"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.9"
+  }
+}
