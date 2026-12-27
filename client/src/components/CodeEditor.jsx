@@ -3,11 +3,20 @@ import Editor from "@monaco-editor/react";
 import { MonacoBinding } from "y-monaco";
 import { LANGUAGES } from "../utils/starterCode";
 
+const SAFE_HEX_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+
+function sanitizeHexColor(value) {
+  return typeof value === "string" && SAFE_HEX_COLOR_RE.test(value.trim())
+    ? value.trim()
+    : "#3B82F6";
+}
+
 function escapeCssContent(value) {
   return String(value || "User")
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
-    .replace(/\n/g, " ");
+    .replace(/[\r\n\f]/g, " ")
+    .slice(0, 40);
 }
 
 export default function CodeEditor({
@@ -35,8 +44,8 @@ export default function CodeEditor({
     function syncCursorStyles() {
       const rules = [];
       provider.awareness.getStates().forEach((state, clientId) => {
-        if (!state?.user) return;
-        const color = state.user.color || "#3B82F6";
+        if (!state?.user || !Number.isInteger(clientId)) return;
+        const color = sanitizeHexColor(state.user.color);
         const name = escapeCssContent(state.user.name || "Guest");
         rules.push(`
           .yRemoteSelection-${clientId} {

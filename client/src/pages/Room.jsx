@@ -116,6 +116,7 @@ export default function Room() {
     const idb = new IndexeddbPersistence(`synq-room-${roomId}`, doc);
     const provider = new WebsocketProvider(getWsServerUrl(), roomId, doc, {
       params: token ? { token } : {},
+      disableBc: true,
     });
 
     const userColor = pickUserColor(`${displayName}-${roomId}`);
@@ -172,7 +173,21 @@ export default function Room() {
       const sharedLang = yMeta.get("language");
       if (sharedLang) setLanguage(sharedLang);
       const sharedRun = yMeta.get("lastRun");
-      if (sharedRun) setLastRun(sharedRun);
+      if (sharedRun) {
+        const isStaleRun =
+          sharedRun.isRunning &&
+          typeof sharedRun.timestamp === "number" &&
+          Date.now() - sharedRun.timestamp > 30_000;
+        setLastRun(
+          isStaleRun
+            ? {
+                ...sharedRun,
+                isRunning: false,
+                stderr: sharedRun.stderr || "Previous run interrupted",
+              }
+            : sharedRun
+        );
+      }
     }
     syncMeta();
     yMeta.observe(syncMeta);

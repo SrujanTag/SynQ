@@ -89,10 +89,13 @@ export function attachWsServer(httpServer, options = {}) {
   const debounceMs = Number(options.debounceMs ?? 2000);
   const docs = new Map();
   const debounceTimers = new Map();
+  const pendingSaves = new Map();
+  const pendingUpgrades = new Map();
   const roomSockets = new Map();
+  let closing = false;
 
   async function saveDocToDb(roomId, ydoc) {
-    if (!isValidUuid(roomId)) return;
+    if (!isValidUuid(roomId) || closing) return;
     const state = Buffer.from(Y.encodeStateAsUpdate(ydoc));
     const metaLang = ydoc.getMap("meta").get("language");
 
@@ -113,17 +116,36 @@ export function attachWsServer(httpServer, options = {}) {
     }
   }
 
+  function runSerializedSave(roomId, ydoc) {
+    const prev = pendingSaves.get(roomId) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => saveDocToDb(roomId, ydoc));
+    const tracked = next.finally(() => {
+      if (pendingSaves.get(roomId) === tracked) {
+        pendingSaves.delete(roomId);
+      }
+    });
+    pendingSaves.set(roomId, tracked);
+    return tracked;
+  }
+
   function scheduleSave(roomId, ydoc) {
+    if (closing) return;
     const existing = debounceTimers.get(roomId);
     if (existing) clearTimeout(existing);
 
     const timer = setTimeout(() => {
       debounceTimers.delete(roomId);
-      saveDocToDb(roomId, ydoc).catch((err) => {
+      runSerializedSave(roomId, ydoc).catch((err) => {
         console.error(`Failed debounced save for room ${roomId}:`, err.message);
       });
     }, debounceMs);
     debounceTimers.set(roomId, timer);
+  }
+
+  function hasActiveWaiters(roomId) {
+    return (pendingUpgrades.get(roomId) || 0) > 0;
   }
 
   function getOrLoadDoc(roomId) {
@@ -131,40 +153,67 @@ export function attachWsServer(httpServer, options = {}) {
       return docs.get(roomId);
     }
     const doc = new RoomDoc(roomId, scheduleSave);
-    doc.loadPromise = (async () => {
-      const { rows } = await pool.query(
-        "SELECT yjs_state, language FROM rooms WHERE id = $1",
-        [roomId]
-      );
-      const row = rows[0];
-      if (!row) return;
-      if (row.yjs_state) {
-        Y.applyUpdate(doc, new Uint8Array(row.yjs_state), "postgres-load");
-      }
-      const meta = doc.getMap("meta");
-      if (!meta.get("language") && row.language) {
-        doc.transact(() => {
-          meta.set("language", row.language);
-        }, "postgres-load");
-      }
-    })();
+    const prevSave = pendingSaves.get(roomId) || Promise.resolve();
+
+    doc.loadPromise = prevSave
+      .catch(() => {})
+      .then(async () => {
+        const { rows } = await pool.query(
+          "SELECT yjs_state, language FROM rooms WHERE id = $1",
+          [roomId]
+        );
+        const row = rows[0];
+        if (!row) return;
+        if (row.yjs_state) {
+          Y.applyUpdate(doc, new Uint8Array(row.yjs_state), "postgres-load");
+        }
+        const meta = doc.getMap("meta");
+        if (!meta.get("language") && row.language) {
+          doc.transact(() => {
+            meta.set("language", row.language);
+          }, "postgres-load");
+        }
+      })
+      .catch((err) => {
+        // Evict failed doc so transient DB errors never wedge a room permanently
+        if (docs.get(roomId) === doc) {
+          docs.delete(roomId);
+          try {
+            doc.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
+      });
+
     docs.set(roomId, doc);
     return doc;
   }
 
   async function flushAndUnloadIfEmpty(doc) {
-    if (doc.conns.size > 0) return;
+    if (closing) return;
+    if (doc.conns.size > 0 || hasActiveWaiters(doc.name)) return;
+
     const pending = debounceTimers.get(doc.name);
     if (pending) {
       clearTimeout(pending);
       debounceTimers.delete(doc.name);
     }
-    docs.delete(doc.name);
+
     try {
-      await saveDocToDb(doc.name, doc);
+      await runSerializedSave(doc.name, doc);
     } catch (err) {
       console.error(`Failed flush save for room ${doc.name}:`, err.message);
-    } finally {
+    }
+
+    // Re-check after async flush: only remove and destroy if still unused
+    if (
+      docs.get(doc.name) === doc &&
+      doc.conns.size === 0 &&
+      !hasActiveWaiters(doc.name)
+    ) {
+      docs.delete(doc.name);
       doc.destroy();
     }
   }
@@ -179,10 +228,9 @@ export function attachWsServer(httpServer, options = {}) {
       const messageType = decoding.readVarUint(decoder);
 
       if (messageType === MESSAGE_SYNC) {
-        // Peek sync sub-type before mutating doc if socket is read-only viewer
         if (role === "viewer") {
           const peekDecoder = decoding.createDecoder(bytes);
-          decoding.readVarUint(peekDecoder); // messageType
+          decoding.readVarUint(peekDecoder);
           const syncType = decoding.readVarUint(peekDecoder);
           if (syncType !== SYNC_STEP_1) {
             return;
@@ -209,6 +257,7 @@ export function attachWsServer(httpServer, options = {}) {
   const wss = new WebSocketServer({ noServer: true });
 
   httpServer.on("upgrade", async (req, socket, head) => {
+    let trackedRoomId = null;
     try {
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const match = url.pathname.match(/^\/ws\/([^/]+)\/?$/);
@@ -218,7 +267,15 @@ export function attachWsServer(httpServer, options = {}) {
         return;
       }
 
-      const roomId = decodeURIComponent(match[1]);
+      let roomId;
+      try {
+        roomId = decodeURIComponent(match[1]);
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
       if (!isValidUuid(roomId)) {
         socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
         socket.destroy();
@@ -234,6 +291,10 @@ export function attachWsServer(httpServer, options = {}) {
         return;
       }
 
+      // Pin room against unload while loading/upgrading
+      trackedRoomId = roomId;
+      pendingUpgrades.set(roomId, (pendingUpgrades.get(roomId) || 0) + 1);
+
       const doc = getOrLoadDoc(roomId);
       if (doc.loadPromise) {
         await doc.loadPromise;
@@ -242,6 +303,11 @@ export function attachWsServer(httpServer, options = {}) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.binaryType = "arraybuffer";
         doc.conns.set(ws, new Set());
+
+        const remaining = (pendingUpgrades.get(roomId) || 1) - 1;
+        if (remaining <= 0) pendingUpgrades.delete(roomId);
+        else pendingUpgrades.set(roomId, remaining);
+        trackedRoomId = null;
 
         const entry = {
           ws,
@@ -320,8 +386,15 @@ export function attachWsServer(httpServer, options = {}) {
         }
       });
     } catch (err) {
+      if (trackedRoomId) {
+        const remaining = (pendingUpgrades.get(trackedRoomId) || 1) - 1;
+        if (remaining <= 0) pendingUpgrades.delete(trackedRoomId);
+        else pendingUpgrades.set(trackedRoomId, remaining);
+      }
       console.error("WebSocket upgrade error:", err.message);
-      socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+      if (socket.writable) {
+        socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+      }
       socket.destroy();
     }
   });
@@ -332,7 +405,7 @@ export function attachWsServer(httpServer, options = {}) {
     for (const entry of Array.from(entries)) {
       const shouldClose =
         targetUserId !== null
-          ? Number(entry.userId) === Number(targetUserId)
+          ? entry.userId !== null && Number(entry.userId) === Number(targetUserId)
           : !entry.isOwner;
       if (shouldClose && entry.ws.readyState <= 1) {
         entry.ws.close(4001, "role-updated");
@@ -340,7 +413,40 @@ export function attachWsServer(httpServer, options = {}) {
     }
   }
 
+  async function getRoomStateBuffer(roomId) {
+    if (pendingSaves.has(roomId)) {
+      await pendingSaves.get(roomId).catch(() => {});
+    }
+
+    const activeDoc = docs.get(roomId);
+    if (activeDoc) {
+      if (activeDoc.loadPromise) {
+        await activeDoc.loadPromise;
+      }
+      return Buffer.from(Y.encodeStateAsUpdate(activeDoc));
+    }
+
+    const { rows } = await pool.query(
+      "SELECT yjs_state FROM rooms WHERE id = $1",
+      [roomId]
+    );
+    if (rows[0]?.yjs_state) {
+      return Buffer.from(rows[0].yjs_state);
+    }
+
+    const emptyDoc = new Y.Doc();
+    try {
+      return Buffer.from(Y.encodeStateAsUpdate(emptyDoc));
+    } finally {
+      emptyDoc.destroy();
+    }
+  }
+
   async function restoreRoomText(roomId, text) {
+    if (pendingSaves.has(roomId)) {
+      await pendingSaves.get(roomId).catch(() => {});
+    }
+
     const activeDoc = docs.get(roomId);
     if (activeDoc) {
       if (activeDoc.loadPromise) {
@@ -357,7 +463,7 @@ export function attachWsServer(httpServer, options = {}) {
         clearTimeout(pending);
         debounceTimers.delete(roomId);
       }
-      await saveDocToDb(roomId, activeDoc);
+      await runSerializedSave(roomId, activeDoc);
       return;
     }
 
@@ -375,7 +481,7 @@ export function attachWsServer(httpServer, options = {}) {
         yText.delete(0, yText.length);
         yText.insert(0, text);
       });
-      await saveDocToDb(roomId, tempDoc);
+      await runSerializedSave(roomId, tempDoc);
     } finally {
       tempDoc.destroy();
     }
@@ -386,6 +492,7 @@ export function attachWsServer(httpServer, options = {}) {
   }
 
   async function closeAll() {
+    closing = true;
     for (const timer of debounceTimers.values()) {
       clearTimeout(timer);
     }
@@ -400,6 +507,7 @@ export function attachWsServer(httpServer, options = {}) {
       }
     }
     roomSockets.clear();
+    await Promise.allSettled(Array.from(pendingSaves.values()));
     for (const [name, doc] of docs.entries()) {
       try {
         doc.destroy();
@@ -415,6 +523,7 @@ export function attachWsServer(httpServer, options = {}) {
     notifyRoleChange,
     restoreRoomText,
     getActiveDoc,
+    getRoomStateBuffer,
     closeAll,
   };
 }

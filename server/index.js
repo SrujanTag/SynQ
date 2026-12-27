@@ -16,6 +16,7 @@ const app = createApp({
     notifyRoleChange: (...args) => wsHooksRef?.notifyRoleChange(...args),
     restoreRoomText: (...args) => wsHooksRef?.restoreRoomText(...args),
     getActiveDoc: (...args) => wsHooksRef?.getActiveDoc(...args),
+    getRoomStateBuffer: (...args) => wsHooksRef?.getRoomStateBuffer(...args),
   },
 });
 

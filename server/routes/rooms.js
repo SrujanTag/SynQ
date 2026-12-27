@@ -255,20 +255,27 @@ export function createRoomsRouter(wsHooks = null) {
       ).slice(0, 50);
 
       let stateBuffer = null;
-      const activeDoc = wsHooks?.getActiveDoc?.(roomId);
-      if (activeDoc) {
-        stateBuffer = Buffer.from(Y.encodeStateAsUpdate(activeDoc));
+      if (wsHooks?.getRoomStateBuffer) {
+        stateBuffer = await wsHooks.getRoomStateBuffer(roomId);
       } else {
-        const dbState = await pool.query(
-          "SELECT yjs_state FROM rooms WHERE id = $1",
-          [roomId]
-        );
-        if (dbState.rows[0]?.yjs_state) {
-          stateBuffer = Buffer.from(dbState.rows[0].yjs_state);
+        const activeDoc = wsHooks?.getActiveDoc?.(roomId);
+        if (activeDoc) {
+          if (activeDoc.loadPromise) {
+            await activeDoc.loadPromise;
+          }
+          stateBuffer = Buffer.from(Y.encodeStateAsUpdate(activeDoc));
         } else {
-          const emptyDoc = new Y.Doc();
-          stateBuffer = Buffer.from(Y.encodeStateAsUpdate(emptyDoc));
-          emptyDoc.destroy();
+          const dbState = await pool.query(
+            "SELECT yjs_state FROM rooms WHERE id = $1",
+            [roomId]
+          );
+          if (dbState.rows[0]?.yjs_state) {
+            stateBuffer = Buffer.from(dbState.rows[0].yjs_state);
+          } else {
+            const emptyDoc = new Y.Doc();
+            stateBuffer = Buffer.from(Y.encodeStateAsUpdate(emptyDoc));
+            emptyDoc.destroy();
+          }
         }
       }
 

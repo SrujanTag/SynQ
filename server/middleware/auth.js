@@ -1,7 +1,11 @@
 import jwt from "jsonwebtoken";
 
 function getJwtSecret() {
-  return process.env.JWT_SECRET || "synq_fallback_dev_secret_change_me";
+  const secret = (process.env.JWT_SECRET || "").trim();
+  if (!secret) {
+    throw new Error("JWT_SECRET environment variable is required");
+  }
+  return secret;
 }
 
 export function signToken(user) {
