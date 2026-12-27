@@ -5,26 +5,29 @@ import {
   Play,
   Copy,
   Check,
-  Wifi,
-  WifiOff,
   Loader2,
   PanelLeft,
   LogIn,
   LogOut,
   Pencil,
+  FolderOpen,
+  Download,
+  Shield,
 } from "lucide-react";
-import { LANGUAGES } from "../utils/starterCode";
 
 export default function Navbar({
   roomName,
   isOwner,
+  isDesktop,
   role,
-  language,
-  onLanguageChange,
+  hostOnline,
+  folderName,
+  onLinkFolder,
+  onOpenPermissions,
+  onDownloadZip,
   onRenameRoom,
-  connectionStatus,
-  isOnline,
   isRunning,
+  canRun,
   onRun,
   onCopyLink,
   sidebarOpen,
@@ -61,24 +64,10 @@ export default function Navbar({
     }
   }
 
-  let statusLabel = "Connecting";
-  let statusTone = "text-amber-300 bg-amber-500/10 border-amber-500/25";
-  let StatusIcon = Loader2;
-
-  if (!isOnline) {
-    statusLabel = "Offline · local cache";
-    statusTone = "text-amber-300 bg-amber-500/10 border-amber-500/25";
-    StatusIcon = WifiOff;
-  } else if (connectionStatus === "connected") {
-    statusLabel = "Synced";
-    statusTone = "text-emerald-300 bg-emerald-500/10 border-emerald-500/25";
-    StatusIcon = Wifi;
-  }
-
   return (
-    <header className="h-12 shrink-0 bg-[#1B1E24] border-b border-[#2D323D] px-3 flex items-center justify-between gap-3">
-      {/* Left: Brand + Sidebar toggle + Room Name */}
-      <div className="flex items-center gap-2.5 min-w-0">
+    <header className="h-12 shrink-0 bg-[#1B1E24] border-b border-[#2D323D] px-3 flex items-center justify-between gap-2">
+      {/* Left: Sidebar toggle + Brand (Dashboard link) + Room title */}
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -87,14 +76,15 @@ export default function Navbar({
               ? "bg-[#22262E] border-[#3B82F6]/40 text-[#E6E8EC]"
               : "border-transparent text-[#8F96A3] hover:text-[#E6E8EC] hover:bg-[#22262E]"
           }`}
-          title="Toggle sidebar"
-          aria-label="Toggle sidebar"
+          title="Toggle explorer"
+          aria-label="Toggle explorer"
         >
           <PanelLeft className="w-4 h-4" />
         </button>
 
         <Link
           to="/"
+          title="Back to rooms dashboard"
           className="flex items-center gap-2 text-[#E6E8EC] hover:opacity-90 shrink-0"
         >
           <div className="w-6 h-6 rounded bg-[#3B82F6] flex items-center justify-center">
@@ -114,12 +104,12 @@ export default function Navbar({
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
               onBlur={submitRename}
-              className="px-2 py-0.5 rounded bg-[#14161A] border border-[#3B82F6] text-sm text-[#E6E8EC] focus:outline-none w-44 sm:w-56"
+              className="px-2 py-0.5 rounded bg-[#14161A] border border-[#3B82F6] text-sm text-[#E6E8EC] focus:outline-none w-40 sm:w-52"
             />
           </form>
         ) : (
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-sm font-medium text-[#E6E8EC] truncate max-w-[160px] sm:max-w-[240px]">
+          <div className="flex items-center gap-1 min-w-0">
+            <span className="text-sm font-medium text-[#E6E8EC] truncate max-w-[120px] sm:max-w-[210px]">
               {roomName}
             </span>
             {isOwner && (
@@ -138,39 +128,67 @@ export default function Navbar({
             )}
           </div>
         )}
-      </div>
 
-      {/* Right: Language + Status + Copy Link + Run + Auth */}
-      <div className="flex items-center gap-2 shrink-0">
-        <select
-          value={language}
-          disabled={isViewer}
-          onChange={(e) => onLanguageChange(e.target.value)}
-          title={isViewer ? "Only editors can switch language" : "Select language"}
-          className="h-8 px-2.5 rounded-md bg-[#14161A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] focus:outline-none focus:border-[#3B82F6] disabled:opacity-60 disabled:cursor-not-allowed"
+        {/* Host status indicator */}
+        <span
+          className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0 ${
+            hostOnline
+              ? "bg-emerald-500/15 text-emerald-300"
+              : "bg-[#22262E] text-[#8F96A3]"
+          }`}
         >
-          {LANGUAGES.map((lang) => (
-            <option key={lang.key} value={lang.key}>
-              {lang.label}
-            </option>
-          ))}
-        </select>
-
-        <div
-          className={`hidden md:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium ${statusTone}`}
-        >
-          <StatusIcon
-            className={`w-3.5 h-3.5 ${
-              StatusIcon === Loader2 ? "animate-spin" : ""
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              hostOnline ? "bg-emerald-400" : "bg-[#6B7280]"
             }`}
           />
-          <span>{statusLabel}</span>
-        </div>
+          {hostOnline ? (folderName ? `Live · ${folderName}` : "Host online") : "Host offline"}
+        </span>
+      </div>
+
+      {/* Right: Host folder, Permissions, Download ZIP, Copy, Run, Auth */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {isOwner && isDesktop && (
+          <button
+            type="button"
+            onClick={onLinkFolder}
+            className="h-8 px-2.5 rounded-md bg-[#22262E] hover:bg-[#2A2F3A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] inline-flex items-center gap-1.5"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6]" />
+            <span className="hidden xl:inline">
+              {hostOnline ? "Change folder" : "Link folder"}
+            </span>
+          </button>
+        )}
+
+        {isOwner && (
+          <button
+            type="button"
+            onClick={onOpenPermissions}
+            className="h-8 px-2.5 rounded-md bg-[#22262E] hover:bg-[#2A2F3A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] inline-flex items-center gap-1.5"
+            title="Manage permissions"
+          >
+            <Shield className="w-3.5 h-3.5 text-[#8F96A3]" />
+            <span className="hidden lg:inline">Permissions</span>
+          </button>
+        )}
+
+        {hostOnline && (
+          <button
+            type="button"
+            onClick={onDownloadZip}
+            title="Download project copy (.zip)"
+            className="h-8 px-2.5 rounded-md bg-[#22262E] hover:bg-[#2A2F3A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] inline-flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-[#8F96A3]" />
+            <span className="hidden xl:inline">Download</span>
+          </button>
+        )}
 
         <button
           type="button"
           onClick={handleCopy}
-          className="h-8 px-2.5 rounded-md bg-[#22262E] hover:bg-[#2A2F3A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] inline-flex items-center gap-1.5 transition-colors"
+          className="h-8 px-2.5 rounded-md bg-[#22262E] hover:bg-[#2A2F3A] border border-[#2D323D] text-xs font-medium text-[#E6E8EC] inline-flex items-center gap-1.5"
         >
           {copied ? (
             <>
@@ -188,13 +206,15 @@ export default function Navbar({
         <button
           type="button"
           onClick={onRun}
-          disabled={isViewer || isRunning}
+          disabled={isViewer || isRunning || !canRun}
           title={
             isViewer
               ? "Viewers cannot run code"
-              : "Run code (Ctrl+Enter)"
+              : !canRun
+              ? "Open a C++, Java, Python, or JavaScript file to run"
+              : "Run active file (Ctrl+Enter)"
           }
-          className="h-8 px-3 rounded-md bg-[#22C55E] hover:bg-[#16A34A] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-[#0B120D] inline-flex items-center gap-1.5 transition-colors"
+          className="h-8 px-3 rounded-md bg-[#22C55E] hover:bg-[#16A34A] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[#0B120D] inline-flex items-center gap-1.5 transition-colors"
         >
           {isRunning ? (
             <>
