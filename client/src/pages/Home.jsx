@@ -61,6 +61,7 @@ export default function Home() {
       const payload = {
         name: roomName.trim() || "Untitled workspace",
         language,
+        seedStarter: true,
       };
       if (user) {
         payload.default_role = defaultRole;

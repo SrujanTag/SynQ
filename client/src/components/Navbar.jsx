@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Code2,
@@ -36,6 +36,7 @@ export default function Navbar({
   const [copied, setCopied] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(roomName);
+  const submittingRenameRef = useRef(false);
 
   const isViewer = role === "viewer";
 
@@ -46,11 +47,17 @@ export default function Navbar({
   }
 
   async function submitRename(e) {
-    e.preventDefault();
+    if (e?.preventDefault) e.preventDefault();
+    if (submittingRenameRef.current) return;
+    submittingRenameRef.current = true;
     const trimmed = draftTitle.trim();
     setEditingTitle(false);
-    if (trimmed && trimmed !== roomName) {
-      await onRenameRoom(trimmed);
+    try {
+      if (trimmed && trimmed !== roomName) {
+        await onRenameRoom(trimmed);
+      }
+    } finally {
+      submittingRenameRef.current = false;
     }
   }
 
@@ -207,19 +214,20 @@ export default function Navbar({
             type="button"
             onClick={onLogout}
             title={`Signed in as ${user.username} — click to sign out`}
-            className="h-8 px-2.5 rounded-md border border-[#2D323D] hover:bg-[#22262E] text-xs text-[#8F96A3] hover:text-[#E6E8EC] hidden lg:inline-flex items-center gap-1.5"
+            className="h-8 px-2.5 rounded-md border border-[#2D323D] hover:bg-[#22262E] text-xs text-[#8F96A3] hover:text-[#E6E8EC] inline-flex items-center gap-1.5"
           >
-            <span>{user.username}</span>
+            <span className="hidden sm:inline">{user.username}</span>
             <LogOut className="w-3.5 h-3.5" />
           </button>
         ) : (
           <button
             type="button"
             onClick={onOpenAuth}
-            className="h-8 px-2.5 rounded-md border border-[#2D323D] hover:bg-[#22262E] text-xs text-[#8F96A3] hover:text-[#E6E8EC] hidden lg:inline-flex items-center gap-1.5"
+            title="Sign in"
+            className="h-8 px-2.5 rounded-md border border-[#2D323D] hover:bg-[#22262E] text-xs text-[#8F96A3] hover:text-[#E6E8EC] inline-flex items-center gap-1.5"
           >
             <LogIn className="w-3.5 h-3.5" />
-            <span>Sign in</span>
+            <span className="hidden sm:inline">Sign in</span>
           </button>
         )}
       </div>

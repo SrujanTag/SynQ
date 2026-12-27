@@ -39,7 +39,9 @@ export default function Room() {
   const [connectionStatus, setConnectionStatus] = useState("connecting");
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
   const [outputOpen, setOutputOpen] = useState(true);
   const [authOpen, setAuthOpen] = useState(false);
   const [savingSnapshot, setSavingSnapshot] = useState(false);

@@ -8,6 +8,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
 
 const { Client } = pg;
+const sslOption =
+  process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: false } : undefined;
 
 async function ensureDatabaseExists(databaseUrl) {
   const parsed = new URL(databaseUrl);
@@ -19,7 +21,10 @@ async function ensureDatabaseExists(databaseUrl) {
   const adminUrl = new URL(databaseUrl);
   adminUrl.pathname = "/postgres";
 
-  const adminClient = new Client({ connectionString: adminUrl.toString() });
+  const adminClient = new Client({
+    connectionString: adminUrl.toString(),
+    ssl: sslOption,
+  });
   await adminClient.connect();
   try {
     const existing = await adminClient.query(
@@ -40,7 +45,7 @@ async function ensureDatabaseExists(databaseUrl) {
 async function applySchema(databaseUrl) {
   const schemaPath = path.join(__dirname, "..", "schema.sql");
   const sql = fs.readFileSync(schemaPath, "utf8");
-  const client = new Client({ connectionString: databaseUrl });
+  const client = new Client({ connectionString: databaseUrl, ssl: sslOption });
   await client.connect();
   try {
     await client.query(sql);

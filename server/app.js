@@ -7,6 +7,7 @@ import { createExecuteRouter } from "./routes/execute.js";
 
 export function createApp(deps = {}) {
   const app = express();
+  app.set("trust proxy", 1);
 
   const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:5173")
     .split(",")

@@ -15,6 +15,13 @@ export function createExecuteRouter({
 
   function checkRateLimit(ip) {
     const now = Date.now();
+    if (buckets.size > 500) {
+      for (const [key, val] of buckets.entries()) {
+        if (now - val.windowStart >= WINDOW_MS) {
+          buckets.delete(key);
+        }
+      }
+    }
     const record = buckets.get(ip);
     if (!record || now - record.windowStart >= WINDOW_MS) {
       buckets.set(ip, { windowStart: now, count: 1 });

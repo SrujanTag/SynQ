@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import { MonacoBinding } from "y-monaco";
 import { LANGUAGES } from "../utils/starterCode";
@@ -26,7 +26,7 @@ export default function CodeEditor({
   readOnly,
   onRunShortcut,
 }) {
-  const editorRef = useRef(null);
+  const [editorInstance, setEditorInstance] = useState(null);
   const bindingRef = useRef(null);
   const runShortcutRef = useRef(onRunShortcut);
   runShortcutRef.current = onRunShortcut;
@@ -89,12 +89,11 @@ export default function CodeEditor({
     };
   }, [provider]);
 
-  // Bind Monaco model to Yjs shared text
+  // Bind Monaco model to Yjs shared text regardless of whether Monaco or Yjs finishes first
   useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor || !doc || !provider) return;
+    if (!editorInstance || !doc || !provider) return;
 
-    const model = editor.getModel();
+    const model = editorInstance.getModel();
     if (!model) return;
 
     bindingRef.current?.destroy();
@@ -102,7 +101,7 @@ export default function CodeEditor({
     bindingRef.current = new MonacoBinding(
       yText,
       model,
-      new Set([editor]),
+      new Set([editorInstance]),
       provider.awareness
     );
 
@@ -110,7 +109,7 @@ export default function CodeEditor({
       bindingRef.current?.destroy();
       bindingRef.current = null;
     };
-  }, [doc, provider]);
+  }, [editorInstance, doc, provider]);
 
   function handleBeforeMount(monaco) {
     monaco.editor.defineTheme("synq-dark", {
@@ -130,18 +129,7 @@ export default function CodeEditor({
   }
 
   function handleDidMount(editor, monaco) {
-    editorRef.current = editor;
-
-    // Bind immediately if doc & provider are already ready
-    if (doc && provider && editor.getModel()) {
-      bindingRef.current?.destroy();
-      bindingRef.current = new MonacoBinding(
-        doc.getText("monaco"),
-        editor.getModel(),
-        new Set([editor]),
-        provider.awareness
-      );
-    }
+    setEditorInstance(editor);
 
     // Ctrl+Enter / Cmd+Enter triggers Run
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {

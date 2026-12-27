@@ -9,6 +9,7 @@ import {
   getRoomWithRole,
   isValidUuid,
 } from "../services/permissions.js";
+import { buildSeededYjsState } from "../services/starterTemplates.js";
 
 export function createRoomsRouter(wsHooks = null) {
   const router = Router();
@@ -58,12 +59,13 @@ export function createRoomsRouter(wsHooks = null) {
 
       const ownerId = req.user ? req.user.id : null;
       const defaultRole = ownerId ? requestedRole : "editor";
+      const initialState = req.body?.seedStarter ? buildSeededYjsState(language) : null;
 
       const { rows } = await pool.query(
-        `INSERT INTO rooms (name, language, owner_id, default_role)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO rooms (name, language, owner_id, default_role, yjs_state)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING id, name, language, owner_id, default_role, created_at, updated_at`,
-        [name, language, ownerId, defaultRole]
+        [name, language, ownerId, defaultRole, initialState]
       );
 
       const room = rows[0];
@@ -217,7 +219,8 @@ export function createRoomsRouter(wsHooks = null) {
   router.get("/:id/snapshots", optionalAuth, async (req, res, next) => {
     try {
       const roomId = req.params.id;
-      if (!isValidUuid(roomId)) {
+      const access = await getRoomWithRole(roomId, req.user?.id ?? null);
+      if (!access) {
         return res.status(404).json({ error: "Room not found" });
       }
       const { rows } = await pool.query(

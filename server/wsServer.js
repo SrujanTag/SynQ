@@ -300,6 +300,18 @@ export function attachWsServer(httpServer, options = {}) {
         await doc.loadPromise;
       }
 
+      // Re-verify room access after async DB load so mid-upgrade role changes apply
+      const freshAccess = await getRoomWithRole(roomId, user?.id ?? null);
+      if (!freshAccess) {
+        const remaining = (pendingUpgrades.get(roomId) || 1) - 1;
+        if (remaining <= 0) pendingUpgrades.delete(roomId);
+        else pendingUpgrades.set(roomId, remaining);
+        trackedRoomId = null;
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.binaryType = "arraybuffer";
         doc.conns.set(ws, new Set());
@@ -312,7 +324,7 @@ export function attachWsServer(httpServer, options = {}) {
         const entry = {
           ws,
           userId: user?.id ?? null,
-          isOwner: access.isOwner,
+          isOwner: freshAccess.isOwner,
         };
         if (!roomSockets.has(roomId)) {
           roomSockets.set(roomId, new Set());
@@ -340,7 +352,7 @@ export function attachWsServer(httpServer, options = {}) {
         });
 
         ws.on("message", (data) => {
-          handleIncomingMessage(ws, doc, access.role, data);
+          handleIncomingMessage(ws, doc, freshAccess.role, data);
         });
 
         ws.on("close", () => {

@@ -51,22 +51,27 @@ export async function executeRemoteCode({ language, code, stdin = "" }) {
 
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const err = new Error(
-        data?.message || data?.error || `Execution service returned HTTP ${response.status}`
-      );
-      err.statusCode = response.status === 401 ? 502 : response.status;
+      const upstreamMsg =
+        data?.message || data?.error || `Execution service returned HTTP ${response.status}`;
+      const err = new Error(upstreamMsg);
+      err.statusCode =
+        response.status === 401 || response.status === 403 ? 502 : response.status;
       throw err;
     }
 
     const compileErr = data?.compile?.stderr || "";
     const runStdout = data?.run?.stdout ?? data?.output ?? "";
     const runStderr = data?.run?.stderr ?? data?.error ?? "";
-    const combinedStderr = [compileErr, runStderr].filter(Boolean).join("\n");
+    const signal = data?.compile?.signal || data?.run?.signal || null;
+    const signalNote = signal ? `Process terminated by signal ${signal}` : "";
+    const combinedStderr = [compileErr, runStderr, signalNote].filter(Boolean).join("\n");
     const exitCode =
       typeof data?.compile?.code === "number" && data.compile.code !== 0
         ? data.compile.code
         : typeof data?.run?.code === "number"
         ? data.run.code
+        : signal
+        ? 137
         : combinedStderr
         ? 1
         : 0;

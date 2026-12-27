@@ -17,4 +17,15 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom", "react-router-dom"],
+          yjs: ["yjs", "y-websocket", "y-indexeddb"],
+          monaco: ["monaco-editor", "@monaco-editor/react", "y-monaco"],
+        },
+      },
+    },
+  },
 });
