@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import { checkDbHealth } from "./db.js";
 import authRouter from "./routes/auth.js";
+import { createRoomsRouter } from "./routes/rooms.js";
 
 export function createApp(deps = {}) {
   const app = express();
@@ -39,6 +40,7 @@ export function createApp(deps = {}) {
   });
 
   app.use("/api/auth", authRouter);
+  app.use("/api/rooms", createRoomsRouter(deps.wsHooks || null));
 
   app.use((err, _req, res, _next) => {
     if (err?.type === "entity.too.large") {
