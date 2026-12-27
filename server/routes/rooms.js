@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import { pool } from "../db.js";
 import { optionalAuth, requireAuth } from "../middleware/auth.js";
 import {
+  VALID_DEFAULT_ROLES,
   VALID_LANGUAGES,
   VALID_ROLES,
   getRoomMembers,
@@ -14,18 +15,49 @@ import { buildSeededYjsState } from "../services/starterTemplates.js";
 export function createRoomsRouter(wsHooks = null) {
   const router = Router();
 
-  // List rooms created by signed-in user (handy for Home page recent rooms)
+  // List owned and shared rooms for signed-in user
   router.get("/", requireAuth, async (req, res, next) => {
     try {
-      const { rows } = await pool.query(
-        `SELECT id, name, language, owner_id, default_role, created_at, updated_at
-         FROM rooms
-         WHERE owner_id = $1
-         ORDER BY updated_at DESC
-         LIMIT 20`,
-        [req.user.id]
-      );
-      return res.status(200).json({ rooms: rows });
+      const [ownedRes, sharedRes] = await Promise.all([
+        pool.query(
+          `SELECT r.id, r.name, r.language, r.owner_id, r.default_role,
+                  r.host_folder_name, r.created_at, r.updated_at,
+                  COUNT(rm.user_id)::int AS member_count
+           FROM rooms r
+           LEFT JOIN room_members rm ON rm.room_id = r.id
+           WHERE r.owner_id = $1
+           GROUP BY r.id
+           ORDER BY r.updated_at DESC
+           LIMIT 100`,
+          [req.user.id]
+        ),
+        pool.query(
+          `SELECT r.id, r.name, r.language, r.owner_id, r.default_role,
+                  r.host_folder_name, r.created_at, r.updated_at,
+                  rm.role AS member_role,
+                  u.username AS owner_username
+           FROM room_members rm
+           JOIN rooms r ON r.id = rm.room_id
+           LEFT JOIN users u ON u.id = r.owner_id
+           WHERE rm.user_id = $1
+           ORDER BY r.updated_at DESC
+           LIMIT 100`,
+          [req.user.id]
+        ),
+      ]);
+
+      const attachStatus = (row) => ({
+        ...row,
+        hostOnline: Boolean(wsHooks?.isHostOnline?.(row.id)),
+      });
+
+      const ownedRooms = ownedRes.rows.map(attachStatus);
+      const sharedRooms = sharedRes.rows.map(attachStatus);
+      return res.status(200).json({
+        rooms: ownedRooms,
+        ownedRooms,
+        sharedRooms,
+      });
     } catch (err) {
       return next(err);
     }
@@ -48,12 +80,14 @@ export function createRoomsRouter(wsHooks = null) {
           error: "Unsupported language. Choose cpp, python, javascript, or java.",
         });
       }
-      if (!VALID_ROLES.has(requestedRole)) {
-        return res.status(400).json({ error: "default_role must be editor or viewer" });
+      if (!VALID_DEFAULT_ROLES.has(requestedRole)) {
+        return res
+          .status(400)
+          .json({ error: "default_role must be none, editor, or viewer" });
       }
-      if (!req.user && requestedRole === "viewer") {
+      if (!req.user && requestedRole !== "editor") {
         return res.status(400).json({
-          error: "Sign in to create a read-only viewer room so you retain owner access",
+          error: "Sign in to configure restricted or read-only room access",
         });
       }
 
@@ -64,7 +98,7 @@ export function createRoomsRouter(wsHooks = null) {
       const { rows } = await pool.query(
         `INSERT INTO rooms (name, language, owner_id, default_role, yjs_state)
          VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, language, owner_id, default_role, created_at, updated_at`,
+         RETURNING id, name, language, owner_id, default_role, host_folder_name, created_at, updated_at`,
         [name, language, ownerId, defaultRole, initialState]
       );
 
@@ -87,11 +121,18 @@ export function createRoomsRouter(wsHooks = null) {
       if (!access) {
         return res.status(404).json({ error: "Room not found" });
       }
+      if (access.role === "none") {
+        return res.status(403).json({
+          error: "You do not have access to this room",
+          requiresAccess: true,
+        });
+      }
       const members = access.isOwner ? await getRoomMembers(roomId) : [];
       return res.status(200).json({
         room: access.room,
         role: access.role,
         isOwner: access.isOwner,
+        hostOnline: Boolean(wsHooks?.isHostOnline?.(roomId)),
         members,
       });
     } catch (err) {
@@ -126,14 +167,25 @@ export function createRoomsRouter(wsHooks = null) {
 
       if (req.body?.default_role !== undefined) {
         const role = String(req.body.default_role).trim().toLowerCase();
-        if (!VALID_ROLES.has(role)) {
-          return res.status(400).json({ error: "default_role must be editor or viewer" });
+        if (!VALID_DEFAULT_ROLES.has(role)) {
+          return res
+            .status(400)
+            .json({ error: "default_role must be none, editor, or viewer" });
         }
         if (role !== access.room.default_role) {
           defaultRoleChanged = true;
         }
         values.push(role);
         updates.push(`default_role = $${values.length}`);
+      }
+
+      if (req.body?.host_folder_name !== undefined) {
+        const folderName =
+          req.body.host_folder_name === null
+            ? null
+            : String(req.body.host_folder_name).trim().slice(0, 255) || null;
+        values.push(folderName);
+        updates.push(`host_folder_name = $${values.length}`);
       }
 
       if (updates.length === 0) {
@@ -145,7 +197,7 @@ export function createRoomsRouter(wsHooks = null) {
         `UPDATE rooms
          SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP
          WHERE id = $${values.length}
-         RETURNING id, name, language, owner_id, default_role, created_at, updated_at`,
+         RETURNING id, name, language, owner_id, default_role, host_folder_name, created_at, updated_at`,
         values
       );
 
@@ -154,6 +206,26 @@ export function createRoomsRouter(wsHooks = null) {
       }
 
       return res.status(200).json({ room: rows[0] });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // Owner-only room deletion
+  router.delete("/:id", requireAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const access = await getRoomWithRole(roomId, req.user.id);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (!access.isOwner) {
+        return res.status(403).json({ error: "Only the room owner can delete this room" });
+      }
+
+      await pool.query("DELETE FROM rooms WHERE id = $1", [roomId]);
+      wsHooks?.notifyRoomDeleted?.(roomId);
+      return res.status(200).json({ deleted: true, id: roomId });
     } catch (err) {
       return next(err);
     }
@@ -215,6 +287,36 @@ export function createRoomsRouter(wsHooks = null) {
     }
   });
 
+  // Owner-only member revocation
+  router.delete("/:id/members/:userId", requireAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const targetUserId = Number(req.params.userId);
+      if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+        return res.status(400).json({ error: "Invalid user ID" });
+      }
+
+      const access = await getRoomWithRole(roomId, req.user.id);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (!access.isOwner) {
+        return res.status(403).json({ error: "Only the room owner can remove members" });
+      }
+
+      await pool.query(
+        "DELETE FROM room_members WHERE room_id = $1 AND user_id = $2",
+        [roomId, targetUserId]
+      );
+      wsHooks?.notifyRoleChange?.(roomId, targetUserId);
+
+      const members = await getRoomMembers(roomId);
+      return res.status(200).json({ members });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   // List version history snapshots (without raw binary state)
   router.get("/:id/snapshots", optionalAuth, async (req, res, next) => {
     try {
@@ -222,6 +324,9 @@ export function createRoomsRouter(wsHooks = null) {
       const access = await getRoomWithRole(roomId, req.user?.id ?? null);
       if (!access) {
         return res.status(404).json({ error: "Room not found" });
+      }
+      if (access.role === "none") {
+        return res.status(403).json({ error: "You do not have access to this room" });
       }
       const { rows } = await pool.query(
         `SELECT id, room_id, label, created_by, created_at

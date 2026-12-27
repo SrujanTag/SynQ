@@ -2,6 +2,7 @@ import { pool } from "../db.js";
 
 export const VALID_LANGUAGES = new Set(["cpp", "python", "javascript", "java"]);
 export const VALID_ROLES = new Set(["editor", "viewer"]);
+export const VALID_DEFAULT_ROLES = new Set(["none", "editor", "viewer"]);
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -14,7 +15,7 @@ export async function getRoomWithRole(roomId, userId = null) {
   if (!isValidUuid(roomId)) return null;
 
   const { rows } = await pool.query(
-    `SELECT id, name, language, owner_id, default_role, created_at, updated_at
+    `SELECT id, name, language, owner_id, default_role, host_folder_name, created_at, updated_at
      FROM rooms
      WHERE id = $1`,
     [roomId]

@@ -21,11 +21,29 @@ CREATE TABLE IF NOT EXISTS rooms (
         CHECK (language IN ('cpp', 'python', 'javascript', 'java')),
     owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     default_role VARCHAR(20) NOT NULL DEFAULT 'editor'
-        CHECK (default_role IN ('editor', 'viewer')),
+        CHECK (default_role IN ('none', 'editor', 'viewer')),
+    host_folder_name VARCHAR(255),
     yjs_state BYTEA,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Idempotent column & constraint migration for existing databases
+ALTER TABLE rooms ADD COLUMN IF NOT EXISTS host_folder_name VARCHAR(255);
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'rooms_default_role_check'
+          AND conrelid = 'rooms'::regclass
+    ) THEN
+        ALTER TABLE rooms DROP CONSTRAINT rooms_default_role_check;
+    END IF;
+    ALTER TABLE rooms
+        ADD CONSTRAINT rooms_default_role_check
+        CHECK (default_role IN ('none', 'editor', 'viewer'));
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_rooms_owner_id ON rooms(owner_id);
 
