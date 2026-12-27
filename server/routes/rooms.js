@@ -1,4 +1,5 @@
 import { Router } from "express";
+import * as Y from "yjs";
 import { pool } from "../db.js";
 import { optionalAuth, requireAuth } from "../middleware/auth.js";
 import {
@@ -206,6 +207,135 @@ export function createRoomsRouter(wsHooks = null) {
       return res.status(200).json({
         member: { user_id: target.id, username: target.username, email: target.email, role },
         members,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // List version history snapshots (without raw binary state)
+  router.get("/:id/snapshots", optionalAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      if (!isValidUuid(roomId)) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      const { rows } = await pool.query(
+        `SELECT id, room_id, label, created_by, created_at
+         FROM room_snapshots
+         WHERE room_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 50`,
+        [roomId]
+      );
+      return res.status(200).json({ snapshots: rows });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // Save a named snapshot (editors and owner only)
+  router.post("/:id/snapshots", optionalAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const access = await getRoomWithRole(roomId, req.user?.id ?? null);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (access.role !== "editor") {
+        return res.status(403).json({ error: "Viewers cannot save snapshots" });
+      }
+
+      const label =
+        String(req.body?.label || "").trim().slice(0, 100) ||
+        `Snapshot ${new Date().toLocaleTimeString()}`;
+      const createdBy = (
+        req.user?.username ||
+        String(req.body?.createdBy || "Guest").trim()
+      ).slice(0, 50);
+
+      let stateBuffer = null;
+      const activeDoc = wsHooks?.getActiveDoc?.(roomId);
+      if (activeDoc) {
+        stateBuffer = Buffer.from(Y.encodeStateAsUpdate(activeDoc));
+      } else {
+        const dbState = await pool.query(
+          "SELECT yjs_state FROM rooms WHERE id = $1",
+          [roomId]
+        );
+        if (dbState.rows[0]?.yjs_state) {
+          stateBuffer = Buffer.from(dbState.rows[0].yjs_state);
+        } else {
+          const emptyDoc = new Y.Doc();
+          stateBuffer = Buffer.from(Y.encodeStateAsUpdate(emptyDoc));
+          emptyDoc.destroy();
+        }
+      }
+
+      const { rows } = await pool.query(
+        `INSERT INTO room_snapshots (room_id, label, created_by, snapshot_state)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, room_id, label, created_by, created_at`,
+        [roomId, label, createdBy, stateBuffer]
+      );
+
+      return res.status(201).json({ snapshot: rows[0] });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // Restore snapshot CRDT-safely onto live Y.Doc + DB (editors and owner only)
+  router.post("/:id/snapshots/:snapshotId/restore", optionalAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const snapshotId = Number(req.params.snapshotId);
+      if (!Number.isInteger(snapshotId) || snapshotId <= 0) {
+        return res.status(404).json({ error: "Snapshot not found" });
+      }
+
+      const access = await getRoomWithRole(roomId, req.user?.id ?? null);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (access.role !== "editor") {
+        return res.status(403).json({ error: "Viewers cannot restore snapshots" });
+      }
+
+      const { rows } = await pool.query(
+        `SELECT id, room_id, label, created_by, snapshot_state, created_at
+         FROM room_snapshots
+         WHERE id = $1 AND room_id = $2`,
+        [snapshotId, roomId]
+      );
+      const snap = rows[0];
+      if (!snap) {
+        return res.status(404).json({ error: "Snapshot not found" });
+      }
+
+      // Decode snapshot into a temporary Y.Doc to extract exact text cleanly
+      const tempDoc = new Y.Doc();
+      let restoredText = "";
+      try {
+        Y.applyUpdate(tempDoc, new Uint8Array(snap.snapshot_state));
+        restoredText = tempDoc.getText("monaco").toString();
+      } finally {
+        tempDoc.destroy();
+      }
+
+      if (wsHooks?.restoreRoomText) {
+        await wsHooks.restoreRoomText(roomId, restoredText);
+      }
+
+      return res.status(200).json({
+        restoredText,
+        snapshot: {
+          id: snap.id,
+          room_id: snap.room_id,
+          label: snap.label,
+          created_by: snap.created_by,
+          created_at: snap.created_at,
+        },
       });
     } catch (err) {
       return next(err);
