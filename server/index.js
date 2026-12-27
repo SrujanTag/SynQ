@@ -14,6 +14,10 @@ let wsHooksRef = null;
 const app = createApp({
   wsHooks: {
     notifyRoleChange: (...args) => wsHooksRef?.notifyRoleChange(...args),
+    notifyRoomDeleted: (...args) => wsHooksRef?.notifyRoomDeleted?.(...args),
+    isHostOnline: (...args) => wsHooksRef?.isHostOnline?.(...args) ?? false,
+    requestHostZip: (...args) => wsHooksRef?.requestHostZip?.(...args) ?? false,
+    onHostOffline: (...args) => wsHooksRef?.onHostOffline?.(...args) ?? (() => {}),
     restoreRoomText: (...args) => wsHooksRef?.restoreRoomText(...args),
     getActiveDoc: (...args) => wsHooksRef?.getActiveDoc(...args),
     getRoomStateBuffer: (...args) => wsHooksRef?.getRoomStateBuffer(...args),

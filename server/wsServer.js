@@ -14,8 +14,16 @@ import {
 
 const MESSAGE_SYNC = 0;
 const MESSAGE_AWARENESS = 1;
+const MESSAGE_RPC = 100;
 const SYNC_STEP_1 = 0;
 const PING_TIMEOUT_MS = 30_000;
+
+function encodeRpcMessage(payload) {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MESSAGE_RPC);
+  encoding.writeVarString(encoder, JSON.stringify(payload));
+  return encoding.toUint8Array(encoder);
+}
 
 class RoomDoc extends Y.Doc {
   constructor(name, onUpdatePersist) {
@@ -25,6 +33,7 @@ class RoomDoc extends Y.Doc {
     this.awareness = new awarenessProtocol.Awareness(this);
     this.awareness.setLocalState(null);
     this.loadPromise = null;
+    this.isHostSession = false;
 
     this.awareness.on("update", ({ added, updated, removed }, origin) => {
       const changedClients = added.concat(updated, removed);
@@ -55,7 +64,7 @@ class RoomDoc extends Y.Doc {
           sendMessage(this, conn, payload);
         }
       }
-      if (origin !== "postgres-load") {
+      if (origin !== "postgres-load" && !this.isHostSession) {
         onUpdatePersist(this.name, this);
       }
     });
@@ -92,10 +101,12 @@ export function attachWsServer(httpServer, options = {}) {
   const pendingSaves = new Map();
   const pendingUpgrades = new Map();
   const roomSockets = new Map();
+  const roomHosts = new Map(); // roomId -> host ws
+  const hostOfflineListeners = new Set();
   let closing = false;
 
   async function saveDocToDb(roomId, ydoc) {
-    if (!isValidUuid(roomId) || closing) return;
+    if (!isValidUuid(roomId) || closing || ydoc.isHostSession) return;
     const state = Buffer.from(Y.encodeStateAsUpdate(ydoc));
     const metaLang = ydoc.getMap("meta").get("language");
 
@@ -131,7 +142,7 @@ export function attachWsServer(httpServer, options = {}) {
   }
 
   function scheduleSave(roomId, ydoc) {
-    if (closing) return;
+    if (closing || ydoc.isHostSession) return;
     const existing = debounceTimers.get(roomId);
     if (existing) clearTimeout(existing);
 
@@ -218,7 +229,129 @@ export function attachWsServer(httpServer, options = {}) {
     }
   }
 
-  function handleIncomingMessage(conn, doc, role, rawMessage) {
+  function broadcastRpc(roomId, payload) {
+    const entries = roomSockets.get(roomId);
+    if (!entries) return;
+    const encoded = encodeRpcMessage(payload);
+    for (const entry of entries) {
+      if (entry.ws.readyState === 1) {
+        try {
+          entry.ws.send(encoded);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  function sendRpcToHost(roomId, payload) {
+    const hostWs = roomHosts.get(roomId);
+    if (!hostWs || hostWs.readyState !== 1) return false;
+    try {
+      hostWs.send(encodeRpcMessage(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function handleRpcMessage(conn, doc, entry, role, rawJson) {
+    let msg;
+    try {
+      msg = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== "string") return;
+
+    const roomId = doc.name;
+
+    if (msg.type === "host:register") {
+      if (!entry.isOwner) return;
+      doc.isHostSession = true;
+      const pending = debounceTimers.get(roomId);
+      if (pending) {
+        clearTimeout(pending);
+        debounceTimers.delete(roomId);
+      }
+      roomHosts.set(roomId, conn);
+
+      const folderName = String(msg.folderName || "project").trim().slice(0, 255);
+      const hostName = String(msg.hostName || "Host").trim().slice(0, 60);
+      const tree = msg.tree && typeof msg.tree === "object" ? msg.tree : {};
+
+      pool
+        .query(
+          "UPDATE rooms SET host_folder_name = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+          [folderName, roomId]
+        )
+        .catch(() => {});
+
+      doc.transact(() => {
+        const yTree = doc.getMap("tree");
+        yTree.clear();
+        for (const [relPath, info] of Object.entries(tree)) {
+          if (info && (info.type === "file" || info.type === "dir")) {
+            yTree.set(relPath, info);
+          }
+        }
+        doc.getMap("files").clear();
+        const yMeta = doc.getMap("meta");
+        yMeta.set("hostOnline", true);
+        yMeta.set("folderName", folderName);
+        yMeta.set("hostName", hostName);
+      }, "host-register");
+      return;
+    }
+
+    if (msg.type === "host:tree-sync") {
+      if (roomHosts.get(roomId) !== conn) return;
+      const tree = msg.tree && typeof msg.tree === "object" ? msg.tree : {};
+      doc.transact(() => {
+        const yTree = doc.getMap("tree");
+        const yFiles = doc.getMap("files");
+        for (const existingKey of Array.from(yTree.keys())) {
+          if (!Object.prototype.hasOwnProperty.call(tree, existingKey)) {
+            yTree.delete(existingKey);
+            yFiles.delete(existingKey);
+          }
+        }
+        for (const [relPath, info] of Object.entries(tree)) {
+          if (info && (info.type === "file" || info.type === "dir")) {
+            yTree.set(relPath, info);
+          }
+        }
+      }, "host-tree-sync");
+      return;
+    }
+
+    if (msg.type === "file:request") {
+      if (typeof msg.path !== "string" || !msg.path) return;
+      sendRpcToHost(roomId, { type: "file:request", path: msg.path });
+      return;
+    }
+
+    if (
+      msg.type === "fs:create" ||
+      msg.type === "fs:rename" ||
+      msg.type === "fs:delete"
+    ) {
+      if (role !== "editor") return;
+      sendRpcToHost(roomId, { ...msg });
+      return;
+    }
+
+    if (msg.type === "fs:error") {
+      if (roomHosts.get(roomId) !== conn) return;
+      broadcastRpc(roomId, {
+        type: "fs:error",
+        path: typeof msg.path === "string" ? msg.path : undefined,
+        message: String(msg.message || "Host filesystem error").slice(0, 240),
+      });
+    }
+  }
+
+  function handleIncomingMessage(conn, doc, entry, role, rawMessage) {
     try {
       const bytes =
         rawMessage instanceof Uint8Array
@@ -248,6 +381,9 @@ export function attachWsServer(httpServer, options = {}) {
           decoding.readVarUint8Array(decoder),
           conn
         );
+      } else if (messageType === MESSAGE_RPC) {
+        const json = decoding.readVarString(decoder);
+        handleRpcMessage(conn, doc, entry, role, json);
       }
     } catch (err) {
       console.error("Error processing Yjs WebSocket message:", err.message);
@@ -290,6 +426,11 @@ export function attachWsServer(httpServer, options = {}) {
         socket.destroy();
         return;
       }
+      if (access.role === "none") {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
 
       // Pin room against unload while loading/upgrading
       trackedRoomId = roomId;
@@ -302,12 +443,15 @@ export function attachWsServer(httpServer, options = {}) {
 
       // Re-verify room access after async DB load so mid-upgrade role changes apply
       const freshAccess = await getRoomWithRole(roomId, user?.id ?? null);
-      if (!freshAccess) {
+      if (!freshAccess || freshAccess.role === "none") {
         const remaining = (pendingUpgrades.get(roomId) || 1) - 1;
         if (remaining <= 0) pendingUpgrades.delete(roomId);
         else pendingUpgrades.set(roomId, remaining);
         trackedRoomId = null;
-        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        const statusLine = !freshAccess
+          ? "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"
+          : "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
+        socket.write(statusLine);
         socket.destroy();
         return;
       }
@@ -352,7 +496,7 @@ export function attachWsServer(httpServer, options = {}) {
         });
 
         ws.on("message", (data) => {
-          handleIncomingMessage(ws, doc, freshAccess.role, data);
+          handleIncomingMessage(ws, doc, entry, freshAccess.role, data);
         });
 
         ws.on("close", () => {
@@ -361,6 +505,25 @@ export function attachWsServer(httpServer, options = {}) {
           if (set) {
             set.delete(entry);
             if (set.size === 0) roomSockets.delete(roomId);
+          }
+
+          if (roomHosts.get(roomId) === ws) {
+            roomHosts.delete(roomId);
+            if (!closing) {
+              for (const listener of hostOfflineListeners) {
+                try {
+                  listener(roomId);
+                } catch {
+                  // ignore
+                }
+              }
+              doc.transact(() => {
+                doc.getMap("meta").set("hostOnline", false);
+                doc.getMap("tree").clear();
+                doc.getMap("files").clear();
+              }, "host-offline");
+              broadcastRpc(roomId, { type: "host:offline" });
+            }
           }
 
           if (doc.conns.has(ws)) {
@@ -531,8 +694,64 @@ export function attachWsServer(httpServer, options = {}) {
     await new Promise((resolve) => wss.close(resolve));
   }
 
+  function isHostOnline(roomId) {
+    const hostWs = roomHosts.get(roomId);
+    return Boolean(hostWs && hostWs.readyState === 1);
+  }
+
+  function requestHostZip(roomId, exportId) {
+    return sendRpcToHost(roomId, {
+      type: "project:zip-request",
+      roomId,
+      exportId,
+    });
+  }
+
+  function onHostOffline(listener) {
+    hostOfflineListeners.add(listener);
+    return () => hostOfflineListeners.delete(listener);
+  }
+
+  function notifyRoomDeleted(roomId) {
+    roomHosts.delete(roomId);
+    for (const listener of hostOfflineListeners) {
+      try {
+        listener(roomId);
+      } catch {
+        // ignore
+      }
+    }
+    const pending = debounceTimers.get(roomId);
+    if (pending) {
+      clearTimeout(pending);
+      debounceTimers.delete(roomId);
+    }
+    const entries = roomSockets.get(roomId);
+    if (entries) {
+      for (const entry of Array.from(entries)) {
+        if (entry.ws.readyState <= 1) {
+          entry.ws.close(4002, "room-deleted");
+        }
+      }
+      roomSockets.delete(roomId);
+    }
+    const doc = docs.get(roomId);
+    if (doc) {
+      docs.delete(roomId);
+      try {
+        doc.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return {
     notifyRoleChange,
+    notifyRoomDeleted,
+    isHostOnline,
+    requestHostZip,
+    onHostOffline,
     restoreRoomText,
     getActiveDoc,
     getRoomStateBuffer,
