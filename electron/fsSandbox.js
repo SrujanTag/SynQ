@@ -19,8 +19,8 @@ const IGNORED_NAMES = new Set([
   "venv",
   ".idea",
   ".superpowers",
-  ".DS_Store",
-  "Thumbs.db",
+  ".ds_store",
+  "thumbs.db",
 ]);
 
 const ALLOWED_ENV_TEMPLATES = new Set([
@@ -35,14 +35,25 @@ export function toPosixPath(relPath) {
     .replace(/^\/+|\/+$/g, "");
 }
 
+function normalizeSegmentForCheck(segment) {
+  const base = String(segment || "").toLowerCase();
+  return process.platform === "win32" ? base.replace(/[ .]+$/, "") : base;
+}
+
 export function isIgnoredSegment(segment) {
   if (!segment) return false;
-  if (IGNORED_NAMES.has(segment)) return true;
-  const lower = segment.toLowerCase();
+  const lower = normalizeSegmentForCheck(segment);
+  if (IGNORED_NAMES.has(lower)) return true;
   if (lower === ".env" || lower.startsWith(".env.")) {
     return !ALLOWED_ENV_TEMPLATES.has(lower);
   }
   return false;
+}
+
+function hasIgnoredSegmentInPath(relPath) {
+  const posix = toPosixPath(relPath);
+  if (!posix) return false;
+  return posix.split("/").some(isIgnoredSegment);
 }
 
 function isInsideRoot(targetPath, rootPath) {
@@ -98,7 +109,36 @@ export function safeResolvePath(rootDir, relPath) {
   const candidate = path.resolve(realRoot, ...segments);
   assertStrictlyInsideRoot(candidate, realRoot);
 
-  // Verify the deepest existing ancestor stays inside realRoot (blocks symlink/junction escapes)
+  // Reject dangling symlinks along the path and re-validate resolved real path against jail + ignore rules
+  let walkPath = realRoot;
+  for (const seg of segments) {
+    walkPath = path.join(walkPath, seg);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(walkPath);
+    } catch (err) {
+      if (err.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (lstat.isSymbolicLink()) {
+      let realTarget;
+      try {
+        realTarget = fs.realpathSync(walkPath);
+      } catch {
+        throw new Error("Dangling symlinks are not allowed");
+      }
+      if (!isInsideRoot(realTarget, realRoot)) {
+        throw new Error("Symlink escapes the linked project folder");
+      }
+      const relTarget = path.relative(realRoot, realTarget);
+      if (hasIgnoredSegmentInPath(relTarget)) {
+        throw new Error("Symlink points to a restricted path");
+      }
+    }
+  }
+
   let probe = candidate;
   while (!fs.existsSync(probe)) {
     const parent = path.dirname(probe);
@@ -111,6 +151,10 @@ export function safeResolvePath(rootDir, relPath) {
     if (!isInsideRoot(realProbe, realRoot)) {
       throw new Error("Symlink escapes the linked project folder");
     }
+    const relProbe = path.relative(realRoot, realProbe);
+    if (hasIgnoredSegmentInPath(relProbe)) {
+      throw new Error("Access to restricted path is blocked");
+    }
     if (probe === candidate) {
       assertStrictlyInsideRoot(realProbe, realRoot);
     }
@@ -122,6 +166,9 @@ export function safeResolvePath(rootDir, relPath) {
 export function scanFolderTree(rootDir) {
   const realRoot = fs.realpathSync(rootDir);
   const tree = {};
+  const visitedDirs = new Set([
+    process.platform === "win32" ? realRoot.toLowerCase() : realRoot,
+  ]);
   let count = 0;
 
   function walk(absDir, relPrefix) {
@@ -142,17 +189,24 @@ export function scanFolderTree(rootDir) {
       const fullPath = path.join(absDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
-      // Skip symlinks that resolve outside realRoot
+      // Reject symlinks escaping root, pointing to ignored paths, or forming cycles
+      let realEntry;
       let stat;
       try {
-        const realEntry = fs.realpathSync(fullPath);
+        realEntry = fs.realpathSync(fullPath);
         if (!isInsideRoot(realEntry, realRoot)) continue;
+        const relReal = path.relative(realRoot, realEntry);
+        if (hasIgnoredSegmentInPath(relReal)) continue;
         stat = fs.statSync(realEntry);
       } catch {
         continue;
       }
 
       if (stat.isDirectory()) {
+        const visitKey =
+          process.platform === "win32" ? realEntry.toLowerCase() : realEntry;
+        if (visitedDirs.has(visitKey)) continue;
+        visitedDirs.add(visitKey);
         tree[relPath] = { type: "dir" };
         count += 1;
         walk(fullPath, relPath);

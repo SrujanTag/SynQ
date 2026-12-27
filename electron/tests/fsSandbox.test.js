@@ -57,7 +57,33 @@ test("safeResolvePath blocks traversal, absolute paths, secrets, ignored dirs, a
       fs.symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
       assert.throws(() => safeResolvePath(root, "escape-link/secret.txt"));
     } catch (err) {
-      // Only skip symlink assertion if OS denies symlink creation entirely
+      if (err.code !== "EPERM" && err.code !== "EACCES") {
+        throw err;
+      }
+    }
+
+    // Case-variant ignored names & Win32 trailing spaces rejected
+    assert.throws(() => safeResolvePath(root, ".GIT/config"));
+    assert.throws(() => safeResolvePath(root, "NODE_MODULES/pkg/index.js"));
+    assert.throws(() => safeResolvePath(root, ".env "));
+
+    // In-root symlink pointing to restricted .env must be rejected
+    const envLink = path.join(root, "sneaky-env");
+    try {
+      fs.symlinkSync(path.join(root, ".env"), envLink, "file");
+      assert.throws(() => safeResolvePath(root, "sneaky-env"));
+    } catch (err) {
+      if (err.code !== "EPERM" && err.code !== "EACCES") {
+        throw err;
+      }
+    }
+
+    // Dangling symlink pointing outside root must be rejected
+    const danglingLink = path.join(root, "dangling-out.txt");
+    try {
+      fs.symlinkSync(path.join(outside, "created-via-dangling.txt"), danglingLink, "file");
+      assert.throws(() => safeResolvePath(root, "dangling-out.txt"));
+    } catch (err) {
       if (err.code !== "EPERM" && err.code !== "EACCES") {
         throw err;
       }

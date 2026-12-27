@@ -7,7 +7,11 @@ import { useToast } from "../components/Toast";
 export default function Login() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const nextPath = searchParams.get("next") || "/";
+  const rawNext = searchParams.get("next") || "/";
+  const nextPath =
+    rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.startsWith("/\\")
+      ? rawNext
+      : "/";
 
   const { user, loading, login, register } = useAuth();
   const { showToast } = useToast();
@@ -23,7 +27,7 @@ export default function Login() {
 
   useEffect(() => {
     if (!loading && user) {
-      navigate(nextPath.startsWith("/") ? nextPath : "/", { replace: true });
+      navigate(nextPath, { replace: true });
     }
   }, [user, loading, navigate, nextPath]);
 
@@ -39,7 +43,7 @@ export default function Login() {
         const created = await register(username.trim(), email.trim(), password);
         showToast(`Account created for ${created.username}`, "success");
       }
-      navigate(nextPath.startsWith("/") ? nextPath : "/", { replace: true });
+      navigate(nextPath, { replace: true });
     } catch (err) {
       setError(err?.response?.data?.error || "Could not sign in. Please try again.");
     } finally {

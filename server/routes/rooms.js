@@ -369,6 +369,14 @@ export function createRoomsRouter(wsHooks = null) {
       if (access.role !== "editor") {
         return res.status(403).json({ error: "Viewers cannot save snapshots" });
       }
+      if (
+        wsHooks?.isHostOnline?.(roomId) ||
+        wsHooks?.getActiveDoc?.(roomId)?.isHostSession
+      ) {
+        return res.status(409).json({
+          error: "Snapshots are disabled during live host folder sessions",
+        });
+      }
 
       const label =
         String(req.body?.label || "").trim().slice(0, 100) ||
@@ -431,6 +439,14 @@ export function createRoomsRouter(wsHooks = null) {
       }
       if (access.role !== "editor") {
         return res.status(403).json({ error: "Viewers cannot restore snapshots" });
+      }
+      if (
+        wsHooks?.isHostOnline?.(roomId) ||
+        wsHooks?.getActiveDoc?.(roomId)?.isHostSession
+      ) {
+        return res.status(409).json({
+          error: "Snapshot restore is disabled during live host folder sessions",
+        });
       }
 
       const { rows } = await pool.query(
@@ -565,12 +581,33 @@ export function createRoomsRouter(wsHooks = null) {
         `attachment; filename="${pending.safeName}.zip"`
       );
 
+      const onDownloadClose = () => {
+        if (!req.complete && !req.destroyed) {
+          req.destroy();
+        }
+      };
+      downloadRes.on("close", onDownloadClose);
+
+      req.on("aborted", () => {
+        downloadRes.off("close", onDownloadClose);
+        if (!downloadRes.writableEnded) downloadRes.destroy();
+      });
+
       req.on("error", () => {
-        if (!downloadRes.writableEnded) downloadRes.end();
+        downloadRes.off("close", onDownloadClose);
+        if (!downloadRes.writableEnded) downloadRes.destroy();
         if (!res.headersSent) res.status(500).json({ error: "Upload stream failed" });
       });
 
+      req.on("close", () => {
+        downloadRes.off("close", onDownloadClose);
+        if (!req.complete && !downloadRes.writableEnded) {
+          downloadRes.destroy();
+        }
+      });
+
       req.on("end", () => {
+        downloadRes.off("close", onDownloadClose);
         if (!res.headersSent) res.status(200).json({ ok: true });
       });
 

@@ -87,7 +87,7 @@ async function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -109,6 +109,7 @@ async function createWindow() {
 
 // IPC Handlers
 ipcMain.handle("synq:pick-folder", async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
     title: "Choose project folder to share in SynQ",
     properties: ["openDirectory"],
@@ -169,18 +170,64 @@ ipcMain.handle("synq:delete-entry", (_event, relPath) => {
   return { ok: true, tree: scanFolderTree(activeRootDir) };
 });
 
-ipcMain.handle("synq:upload-zip", async (_event, { uploadUrl, token }) => {
+const EXPORT_PATH_RE =
+  /^\/api\/rooms\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/export\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validateExportUploadUrl(uploadUrl, senderFrameUrl) {
+  let parsed;
+  try {
+    parsed = new URL(uploadUrl);
+  } catch {
+    throw new Error("Invalid export upload URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Invalid export upload protocol");
+  }
+  if (!EXPORT_PATH_RE.test(parsed.pathname)) {
+    throw new Error("Upload URL does not match SynQ export endpoint");
+  }
+
+  const allowedOrigins = new Set(["http://localhost:5000", "http://localhost:5173"]);
+  if (process.env.SYNQ_API_URL) {
+    try {
+      allowedOrigins.add(new URL(process.env.SYNQ_API_URL).origin);
+    } catch {
+      // ignore invalid env
+    }
+  }
+  if (senderFrameUrl) {
+    try {
+      const senderOrigin = new URL(senderFrameUrl).origin;
+      if (senderOrigin && senderOrigin !== "null") {
+        allowedOrigins.add(senderOrigin);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!allowedOrigins.has(parsed.origin)) {
+    throw new Error("Upload URL origin is not trusted");
+  }
+  return parsed.toString();
+}
+
+ipcMain.handle("synq:upload-zip", async (event, { uploadUrl, token }) => {
   if (!activeRootDir) throw new Error("No folder is linked");
   if (!uploadUrl || !token) throw new Error("Missing upload parameters");
 
+  const safeUrl = validateExportUploadUrl(uploadUrl, event.senderFrame?.url);
   const root = activeRootDir;
   const tree = scanFolderTree(root);
   const archive = archiver("zip", { zlib: { level: 6 } });
   const passThrough = new PassThrough();
 
+  archive.on("error", (err) => {
+    passThrough.destroy(err);
+  });
+
   archive.pipe(passThrough);
 
-  const uploadPromise = fetch(uploadUrl, {
+  const uploadPromise = fetch(safeUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -201,8 +248,8 @@ ipcMain.handle("synq:upload-zip", async (_event, { uploadUrl, token }) => {
     }
   }
 
-  await archive.finalize();
-  const res = await uploadPromise;
+  const finalizePromise = archive.finalize();
+  const [res] = await Promise.all([uploadPromise, finalizePromise]);
   if (!res.ok) {
     throw new Error(`Project upload failed (HTTP ${res.status})`);
   }

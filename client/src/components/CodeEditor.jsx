@@ -26,6 +26,7 @@ export default function CodeEditor({
   language,
   readOnly,
   loadingFile,
+  fileError,
   onRunShortcut,
 }) {
   const [editorInstance, setEditorInstance] = useState(null);
@@ -144,6 +145,10 @@ export default function CodeEditor({
           <p className="text-sm text-[#8F96A3]">
             Select a file from the explorer to open it here.
           </p>
+        </div>
+      ) : fileError ? (
+        <div className="absolute inset-0 z-10 flex items-center justify-center px-6 text-center bg-[#14161A]">
+          <p className="text-sm text-rose-300 max-w-md">{fileError}</p>
         </div>
       ) : loadingFile || !yText ? (
         <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 text-sm text-[#8F96A3] bg-[#14161A]">

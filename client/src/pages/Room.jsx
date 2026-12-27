@@ -79,6 +79,7 @@ export default function Room() {
   const [activeFile, setActiveFile] = useState(null);
   const [activeYText, setActiveYText] = useState(null);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [fileError, setFileError] = useState("");
   const [isHostingLocal, setIsHostingLocal] = useState(false);
 
   const [lastRun, setLastRun] = useState(null);
@@ -106,9 +107,11 @@ export default function Room() {
   const isHostingLocalRef = useRef(isHostingLocal);
   isHostingLocalRef.current = isHostingLocal;
 
-  // Host-side debounced disk write-back observers
+  // Host-side debounced disk write-back observers + last-written content map (echo suppression)
   const fileObserversRef = useRef(new Map());
   const writeTimersRef = useRef(new Map());
+  const lastWrittenContentRef = useRef(new Map());
+  const linkedFolderInfoRef = useRef(null);
 
   useEffect(() => {
     if (user?.username) {
@@ -130,6 +133,7 @@ export default function Room() {
       }
     }
     fileObserversRef.current.clear();
+    lastWrittenContentRef.current.clear();
   }, []);
 
   const attachHostWriteBack = useCallback((relPath, yText) => {
@@ -142,8 +146,10 @@ export default function Room() {
       if (existing) clearTimeout(existing);
       const timer = setTimeout(() => {
         writeTimersRef.current.delete(relPath);
+        const content = yText.toString();
+        lastWrittenContentRef.current.set(relPath, content);
         window.synqDesktop
-          ?.writeFile(relPath, yText.toString())
+          ?.writeFile(relPath, content)
           .catch((err) => console.error("Disk write failed:", err));
       }, 250);
       writeTimersRef.current.set(relPath, timer);
@@ -289,17 +295,33 @@ export default function Room() {
           const res = await window.synqDesktop.createEntry(msg.path, msg.entryType);
           sendRpcFrame(provider, { type: "host:tree-sync", tree: res.tree });
         } else if (msg.type === "fs:rename") {
-          const oldText = yFiles.get(msg.oldPath);
-          const contentSnapshot = oldText ? oldText.toString() : null;
-          detachHostWriteBack(msg.oldPath);
+          const oldPrefix = `${msg.oldPath}/`;
+          const movedEntries = [];
+          if (yFiles.has(msg.oldPath)) {
+            movedEntries.push({
+              oldKey: msg.oldPath,
+              newKey: msg.newPath,
+              content: yFiles.get(msg.oldPath).toString(),
+            });
+          }
+          for (const key of Array.from(yFiles.keys())) {
+            if (key.startsWith(oldPrefix)) {
+              movedEntries.push({
+                oldKey: key,
+                newKey: `${msg.newPath}/${key.slice(oldPrefix.length)}`,
+                content: yFiles.get(key).toString(),
+              });
+            }
+          }
+          for (const m of movedEntries) detachHostWriteBack(m.oldKey);
           const res = await window.synqDesktop.renameEntry(msg.oldPath, msg.newPath);
           doc.transact(() => {
-            if (contentSnapshot !== null) {
-              yFiles.delete(msg.oldPath);
+            for (const m of movedEntries) {
+              yFiles.delete(m.oldKey);
               const nextText = new Y.Text();
-              nextText.insert(0, contentSnapshot);
-              yFiles.set(msg.newPath, nextText);
-              attachHostWriteBack(msg.newPath, nextText);
+              nextText.insert(0, m.content);
+              yFiles.set(m.newKey, nextText);
+              attachHostWriteBack(m.newKey, nextText);
             }
           }, "host-load");
           sendRpcFrame(provider, { type: "host:tree-sync", tree: res.tree });
@@ -355,6 +377,7 @@ export default function Room() {
         showToast(msg.message, "error");
         if (msg.path && msg.path === activeFileRef.current) {
           setLoadingFile(false);
+          setFileError(msg.message);
         }
       } else if (msg.type === "host:offline") {
         setHostOnline(false);
@@ -366,6 +389,24 @@ export default function Room() {
         showToast("Host disconnected — room is now offline", "info");
       }
     };
+
+    // Automatically re-register host if WebSocket reconnects while folder is linked
+    provider.on("status", ({ status }) => {
+      if (
+        status === "connected" &&
+        isOwnerRef.current &&
+        isDesktop &&
+        isHostingLocalRef.current &&
+        linkedFolderInfoRef.current
+      ) {
+        sendRpcFrame(provider, {
+          type: "host:register",
+          folderName: linkedFolderInfoRef.current.folderName,
+          hostName: displayNameRef.current || "Host",
+          tree: linkedFolderInfoRef.current.tree,
+        });
+      }
+    });
 
     provider.on("connection-close", (event) => {
       if (event?.code === 4001) {
@@ -453,6 +494,10 @@ export default function Room() {
 
     return () => {
       cleanupHostObservers();
+      if (isDesktop && isHostingLocalRef.current) {
+        window.synqDesktop?.unlinkFolder?.().catch(() => {});
+        linkedFolderInfoRef.current = null;
+      }
       yMeta.unobserve(syncMeta);
       yTree.unobserve(syncTree);
       yFiles.unobserve(syncFiles);
@@ -500,6 +545,9 @@ export default function Room() {
         sendRpcFrame(ySession.provider, { type: "host:tree-sync", tree: evt.tree });
       }
       if (evt.event === "change" && typeof evt.content === "string" && yFiles.has(evt.path)) {
+        if (lastWrittenContentRef.current.get(evt.path) === evt.content) {
+          return;
+        }
         const yText = yFiles.get(evt.path);
         if (yText.toString() !== evt.content) {
           doc.transact(() => {
@@ -509,6 +557,7 @@ export default function Room() {
         }
       } else if (evt.event === "unlink" || evt.event === "unlinkDir") {
         detachHostWriteBack(evt.path);
+        lastWrittenContentRef.current.delete(evt.path);
       }
     });
     return () => unsubscribe?.();
@@ -520,6 +569,7 @@ export default function Room() {
       const info = await window.synqDesktop.pickFolder();
       if (!info) return;
       cleanupHostObservers();
+      linkedFolderInfoRef.current = info;
       setIsHostingLocal(true);
       isHostingLocalRef.current = true;
       setFolderName(info.folderName);
@@ -542,6 +592,7 @@ export default function Room() {
     setOpenTabs((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
     setActiveFile(filePath);
     activeFileRef.current = filePath;
+    setFileError("");
 
     const doc = ySession.doc;
     if (!doc) return;
@@ -553,7 +604,14 @@ export default function Room() {
     } else {
       setActiveYText(null);
       setLoadingFile(true);
-      sendRpcFrame(ySession.provider, { type: "file:request", path: filePath });
+      const sent = sendRpcFrame(ySession.provider, {
+        type: "file:request",
+        path: filePath,
+      });
+      if (!sent) {
+        setLoadingFile(false);
+        setFileError("Connection lost — reconnect to load this file.");
+      }
     }
   }
 
@@ -705,7 +763,7 @@ export default function Room() {
   }
 
   // Guest name prompt for public shared links
-  if (!displayName && !authLoading && !accessDenied && !notFound) {
+  if (!displayName && !loading && !authLoading && !accessDenied && !notFound) {
     return (
       <div className="min-h-screen bg-[#14161A] flex items-center justify-center px-4">
         <form
@@ -924,6 +982,7 @@ export default function Room() {
                 language={activeMonacoLang}
                 readOnly={role === "viewer"}
                 loadingFile={loadingFile}
+                fileError={fileError}
                 onRunShortcut={handleRunCode}
               />
 

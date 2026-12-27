@@ -17,6 +17,8 @@ const MESSAGE_AWARENESS = 1;
 const MESSAGE_RPC = 100;
 const SYNC_STEP_1 = 0;
 const PING_TIMEOUT_MS = 30_000;
+const MAX_TREE_ENTRIES = 2500;
+const MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 function encodeRpcMessage(payload) {
   const encoder = encoding.createEncoder();
@@ -290,9 +292,15 @@ export function attachWsServer(httpServer, options = {}) {
       doc.transact(() => {
         const yTree = doc.getMap("tree");
         yTree.clear();
+        let count = 0;
         for (const [relPath, info] of Object.entries(tree)) {
+          if (count >= MAX_TREE_ENTRIES) break;
           if (info && (info.type === "file" || info.type === "dir")) {
-            yTree.set(relPath, info);
+            yTree.set(relPath, {
+              type: info.type,
+              ...(typeof info.size === "number" ? { size: info.size } : {}),
+            });
+            count += 1;
           }
         }
         doc.getMap("files").clear();
@@ -316,9 +324,15 @@ export function attachWsServer(httpServer, options = {}) {
             yFiles.delete(existingKey);
           }
         }
+        let count = 0;
         for (const [relPath, info] of Object.entries(tree)) {
+          if (count >= MAX_TREE_ENTRIES) break;
           if (info && (info.type === "file" || info.type === "dir")) {
-            yTree.set(relPath, info);
+            yTree.set(relPath, {
+              type: info.type,
+              ...(typeof info.size === "number" ? { size: info.size } : {}),
+            });
+            count += 1;
           }
         }
       }, "host-tree-sync");
@@ -331,13 +345,36 @@ export function attachWsServer(httpServer, options = {}) {
       return;
     }
 
-    if (
-      msg.type === "fs:create" ||
-      msg.type === "fs:rename" ||
-      msg.type === "fs:delete"
-    ) {
+    if (msg.type === "fs:create") {
       if (role !== "editor") return;
-      sendRpcToHost(roomId, { ...msg });
+      if (typeof msg.path !== "string" || !msg.path) return;
+      const entryType = msg.entryType === "dir" ? "dir" : "file";
+      sendRpcToHost(roomId, { type: "fs:create", path: msg.path, entryType });
+      return;
+    }
+
+    if (msg.type === "fs:rename") {
+      if (role !== "editor") return;
+      if (
+        typeof msg.oldPath !== "string" ||
+        !msg.oldPath ||
+        typeof msg.newPath !== "string" ||
+        !msg.newPath
+      ) {
+        return;
+      }
+      sendRpcToHost(roomId, {
+        type: "fs:rename",
+        oldPath: msg.oldPath,
+        newPath: msg.newPath,
+      });
+      return;
+    }
+
+    if (msg.type === "fs:delete") {
+      if (role !== "editor") return;
+      if (typeof msg.path !== "string" || !msg.path) return;
+      sendRpcToHost(roomId, { type: "fs:delete", path: msg.path });
       return;
     }
 
@@ -390,7 +427,10 @@ export function attachWsServer(httpServer, options = {}) {
     }
   }
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
 
   httpServer.on("upgrade", async (req, socket, head) => {
     let trackedRoomId = null;
@@ -453,6 +493,14 @@ export function attachWsServer(httpServer, options = {}) {
           : "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
         socket.write(statusLine);
         socket.destroy();
+        return;
+      }
+
+      if (socket.destroyed) {
+        const remaining = (pendingUpgrades.get(roomId) || 1) - 1;
+        if (remaining <= 0) pendingUpgrades.delete(roomId);
+        else pendingUpgrades.set(roomId, remaining);
+        trackedRoomId = null;
         return;
       }
 
