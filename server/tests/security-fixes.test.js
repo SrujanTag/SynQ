@@ -201,3 +201,25 @@ test("snapshots are blocked during live host sessions, /execute blocks private o
   hostClient.ws.close();
   await hostClient.closePromise;
 });
+
+test("stale JWT for a deleted user returns 401 instead of 500 on POST /api/rooms", async () => {
+  const ghostEmail = `ghost_${unique}@synq.dev`;
+  const ghost = await registerUser(`ghost_${unique}`, ghostEmail);
+  await pool.query("DELETE FROM users WHERE id = $1", [ghost.user.id]);
+
+  const res = await fetch(`${baseUrl}/api/rooms`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ghost.token}`,
+    },
+    body: JSON.stringify({
+      name: "Stale Token Room",
+      language: "javascript",
+      default_role: "none",
+    }),
+  });
+  assert.equal(res.status, 401);
+  const body = await res.json();
+  assert.match(body.error, /session expired|sign in/i);
+});

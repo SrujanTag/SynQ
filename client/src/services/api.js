@@ -15,6 +15,21 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const url = error?.config?.url || "";
+    const isAuthAttempt =
+      url.includes("/auth/login") || url.includes("/auth/register");
+    if (status === 401 && !isAuthAttempt) {
+      localStorage.removeItem("synq_token");
+      window.dispatchEvent(new CustomEvent("synq:unauthorized"));
+    }
+    return Promise.reject(error);
+  }
+);
+
 export function getWsServerUrl() {
   const configured = (import.meta.env.VITE_WS_URL || "").replace(/\/$/, "");
   if (configured) {

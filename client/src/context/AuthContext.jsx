@@ -9,6 +9,16 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(Boolean(localStorage.getItem("synq_token")));
 
   useEffect(() => {
+    function handleUnauthorized() {
+      localStorage.removeItem("synq_token");
+      setToken(null);
+      setUser(null);
+    }
+    window.addEventListener("synq:unauthorized", handleUnauthorized);
+    return () => window.removeEventListener("synq:unauthorized", handleUnauthorized);
+  }, []);
+
+  useEffect(() => {
     if (!token) {
       setUser(null);
       setLoading(false);

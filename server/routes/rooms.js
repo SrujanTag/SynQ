@@ -125,6 +125,11 @@ export function createRoomsRouter(wsHooks = null) {
         isOwner: Boolean(ownerId),
       });
     } catch (err) {
+      if (err?.code === "23503") {
+        return res
+          .status(401)
+          .json({ error: "Your session expired. Please sign in again." });
+      }
       return next(err);
     }
   });
