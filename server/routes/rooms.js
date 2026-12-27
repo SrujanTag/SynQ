@@ -1,7 +1,8 @@
+import crypto from "node:crypto";
 import { Router } from "express";
 import * as Y from "yjs";
 import { pool } from "../db.js";
-import { optionalAuth, requireAuth } from "../middleware/auth.js";
+import { optionalAuth, requireAuth, verifyToken } from "../middleware/auth.js";
 import {
   VALID_DEFAULT_ROLES,
   VALID_LANGUAGES,
@@ -14,6 +15,21 @@ import { buildSeededYjsState } from "../services/starterTemplates.js";
 
 export function createRoomsRouter(wsHooks = null) {
   const router = Router();
+  const pendingExports = new Map();
+
+  wsHooks?.onHostOffline?.((offlineRoomId) => {
+    for (const [exportId, entry] of Array.from(pendingExports.entries())) {
+      if (entry.roomId === offlineRoomId) {
+        clearTimeout(entry.timer);
+        pendingExports.delete(exportId);
+        if (!entry.res.headersSent) {
+          entry.res.status(503).json({ error: "Host went offline during download" });
+        } else {
+          entry.res.end();
+        }
+      }
+    }
+  });
 
   // List owned and shared rooms for signed-in user
   router.get("/", requireAuth, async (req, res, next) => {
@@ -452,6 +468,113 @@ export function createRoomsRouter(wsHooks = null) {
           created_at: snap.created_at,
         },
       });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // Stream project ZIP directly from Host desktop app to collaborator
+  router.get("/:id/export", optionalAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const queryToken = typeof req.query?.token === "string" ? req.query.token : null;
+      const user = req.user || (queryToken ? verifyToken(queryToken) : null);
+
+      const access = await getRoomWithRole(roomId, user?.id ?? null);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (access.role === "none") {
+        return res.status(403).json({ error: "You do not have access to this room" });
+      }
+      if (!wsHooks?.isHostOnline?.(roomId)) {
+        return res
+          .status(503)
+          .json({ error: "Host is offline — project cannot be downloaded right now" });
+      }
+
+      const exportId = crypto.randomUUID();
+      const rawName = access.room.host_folder_name || access.room.name || "synq-project";
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "synq-project";
+
+      const timer = setTimeout(() => {
+        const entry = pendingExports.get(exportId);
+        if (entry) {
+          pendingExports.delete(exportId);
+          if (!res.headersSent) {
+            res.status(504).json({ error: "Timed out waiting for host project export" });
+          } else {
+            res.end();
+          }
+        }
+      }, 15_000);
+
+      pendingExports.set(exportId, { roomId, res, safeName, timer });
+
+      res.on("close", () => {
+        const entry = pendingExports.get(exportId);
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingExports.delete(exportId);
+        }
+      });
+
+      const sent = wsHooks.requestHostZip?.(roomId, exportId);
+      if (!sent) {
+        clearTimeout(timer);
+        pendingExports.delete(exportId);
+        return res
+          .status(503)
+          .json({ error: "Host is offline — project cannot be downloaded right now" });
+      }
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // Host uploads ZIP stream directly to the waiting collaborator response
+  router.post("/:id/export/:exportId", requireAuth, async (req, res, next) => {
+    try {
+      const roomId = req.params.id;
+      const exportId = req.params.exportId;
+
+      const access = await getRoomWithRole(roomId, req.user.id);
+      if (!access) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      if (!access.isOwner) {
+        return res.status(403).json({ error: "Only the room owner can upload a project export" });
+      }
+
+      const pending = pendingExports.get(exportId);
+      if (!pending || pending.roomId !== roomId) {
+        return res.status(404).json({ error: "Export request not found or expired" });
+      }
+
+      clearTimeout(pending.timer);
+      pendingExports.delete(exportId);
+
+      const downloadRes = pending.res;
+      if (downloadRes.writableEnded || downloadRes.destroyed) {
+        return res.status(410).json({ error: "Download client disconnected" });
+      }
+
+      downloadRes.setHeader("Content-Type", "application/zip");
+      downloadRes.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${pending.safeName}.zip"`
+      );
+
+      req.on("error", () => {
+        if (!downloadRes.writableEnded) downloadRes.end();
+        if (!res.headersSent) res.status(500).json({ error: "Upload stream failed" });
+      });
+
+      req.on("end", () => {
+        if (!res.headersSent) res.status(200).json({ ok: true });
+      });
+
+      req.pipe(downloadRes);
     } catch (err) {
       return next(err);
     }
