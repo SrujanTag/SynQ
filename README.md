@@ -1,36 +1,41 @@
 # SynQ
 
-Real-time collaborative code editor in the browser—built with **React**, **Monaco Editor**, **Yjs (CRDTs)**, **Node.js / Express**, **WebSockets**, **PostgreSQL**, and **OnlineCompiler.io**.
+Real-time collaborative code editor and live project workspace—built with **Electron**, **React**, **Monaco Editor**, **Yjs (CRDTs)**, **Node.js / Express**, **WebSockets**, **PostgreSQL**, and **OnlineCompiler.io**.
 
-Multiple users can join a room with a link, edit code simultaneously with live colored cursors, keep editing offline via IndexedDB, persist binary CRDT state to PostgreSQL with debounced writes, save/restore version snapshots, manage `Editor` vs `Read-Only Viewer` access, and execute **C++**, **Java**, **Python**, and **JavaScript** inside a cloud sandbox with zero local compiler installs.
+Sign in to your **Rooms Dashboard** to create, rename, delete, and manage permissions (`Restricted`, `Anyone can view`, `Anyone can edit`, plus per-user invites). Link a real project folder from your PC using **SynQ Desktop**, and collaborators can join instantly from **either a web browser or the desktop app**—browsing the folder tree on demand, editing files with live colored cursors directly onto the host's disk, running C++/Java/Python/JS code in a cloud sandbox, and downloading a `.zip` copy whenever needed. When the host disconnects, the room automatically goes **offline**.
 
 ---
 
 ## Architecture
 
 ```text
-[ Browser: React + Monaco + Yjs + y-indexeddb ]
-       |                              ^
-       | REST (HTTP/JSON)             | WebSocket (/ws/<roomId>, binary diffs + Awareness)
-       v                              v
-+--------------------------------------------------------+
-|  Node.js Unified Server (single PORT, default 5000)    |
-|  - Express: /api/auth, /api/rooms, /api/execute        |
-|  - WS Upgrade: Yjs sync + server-side RBAC guard       |
-|  - Debounced Persistence (2s) + Disconnect Flush       |
-+-------------------+--------------------+---------------+
-                    |                    |
-        SQL (pg)    v                    v  HTTPS (API Key)
-      [ PostgreSQL (BYTEA) ]      [ OnlineCompiler.io (gVisor) ]
+[ Host: SynQ Desktop (Electron) ]              [ Collaborator: Browser or Desktop ]
+  Local Folder (path-jailed fsSandbox)           File Explorer + Tabs + Monaco
+  chokidar watcher + direct disk write-back      On-demand file open + Download .zip
+               |                                                |
+               +===== WSS /ws/<roomId>?token=... (Yjs + RPC) ===+
+                                       |
+               +-----------------------v------------------------+
+               |  Node.js Unified Server (single PORT, 5000)    |
+               |  - Express: /api/auth, /api/rooms, /api/execute|
+               |             /api/rooms/:id/export (ZIP stream) |
+               |  - WS: Yjs Sync (0), Awareness (1),            |
+               |        Host Control RPC (100)                  |
+               |  - Ephemeral RoomDoc (clears on host exit)     |
+               +-----------------------+------------------------+
+                                       |
+                                  PostgreSQL
+                       (users, rooms metadata, room_members)
 ```
 
 ### Key Engineering Decisions
-- **Conflict-free concurrent editing (CRDTs):** `yjs` + `y-monaco` transmit compact binary deltas (`Uint8Array`) instead of full file snapshots, merging concurrent edits without overwriting cursors.
-- **Single-port unified backend:** Express REST endpoints and WebSocket upgrades share one `http.Server` and port so the backend deploys cleanly to free tiers (Render, Railway, Fly.io).
-- **Debounced PostgreSQL persistence:** Active rooms live in memory and write `Y.encodeStateAsUpdate(doc)` to `rooms.yjs_state` (`BYTEA`) 2 seconds after edits pause—plus an immediate flush when the last user disconnects.
-- **Server-side RBAC enforcement:** Read-only viewers get Monaco `readOnly` on the client *and* the WebSocket server drops any forged Yjs sync-write frames from viewer sockets. Live role changes close affected sockets with code `4001` so clients refresh permissions immediately.
-- **CRDT-safe version snapshots:** Restoring an older snapshot decodes it into a temporary `Y.Doc` and replaces the live `Y.Text` inside a single `transact()` call so all connected tabs update cleanly.
-- **Sandboxed cloud execution:** Code execution is proxied through `POST /api/execute` to OnlineCompiler.io's gVisor-sandboxed Piston-compatible API, keeping API keys off the client and untrusted code off the app server.
+- **Host-anchored Live Share:** Source code stays on the host's computer—zero slow full-repo cloning or DB storage of project files. Only the file tree metadata travels on join; individual files stream into Yjs on demand when clicked.
+- **Instant Browser Join + Desktop Hosting:** The creator hosts a local folder through **SynQ Desktop (Electron)**; collaborators join in one click from any browser (no install required) or from SynQ Desktop.
+- **Strict Path-Jailed Sandbox (`electron/fsSandbox.js`):** Canonicalizes paths with `fs.realpathSync`, blocks traversal (`..`), absolute paths, external symlinks/junctions, `.git`, `node_modules`, build artifacts, and `.env*` secret files (while keeping `.env.example` accessible). Uses self-write suppression on `chokidar` to prevent disk write-back echo loops.
+- **Single-Port Unified Backend:** Express REST endpoints, streaming `.zip` export relay, and Yjs WebSockets share one `http.Server` and port so deployment works cleanly on free cloud tiers (Render, Railway, Fly.io).
+- **Server-Side RBAC & Ephemeral Teardown:** Private rooms (`default_role = 'none'`) reject unauthorized REST and WebSocket upgrades with `403`. Viewers cannot send Yjs writes or `fs:create`/`rename`/`delete` RPC commands. Revoking a member closes their open socket immediately with code `4001`; deleting a room closes sockets with `4002`; disconnecting the host clears ephemeral file/tree state and switches the room offline.
+- **Zero-Storage Streaming `.zip` Export:** Collaborators download the project via `GET /api/rooms/:id/export`, piped directly from the host's `archiver` stream (`POST /api/rooms/:id/export/:exportId`) without writing ZIP files to server disk or PostgreSQL.
+- **Sandboxed Code Execution:** Clicking **Run** executes the active C++, Java, Python, or JavaScript file through `POST /api/execute` proxied to OnlineCompiler.io's gVisor-sandboxed API.
 
 ---
 
@@ -40,21 +45,26 @@ Multiple users can join a room with a link, edit code simultaneously with live c
 SynQ/
 ├── client/                     # React + Vite + Tailwind CSS v4 + Monaco + Yjs
 │   ├── src/
-│   │   ├── components/         # CodeEditor, Navbar, Sidebar, OutputPanel, AuthModal, Toast
+│   │   ├── components/         # CodeEditor, FileExplorer, EditorTabs, Navbar, ShareModal, OutputPanel
 │   │   ├── context/            # AuthContext (JWT session)
-│   │   ├── pages/              # Home, Room
-│   │   ├── services/           # Axios API + WS URL helpers
-│   │   └── utils/              # Language configs & starter code
-│   └── vite.config.js          # Dev proxy (/api & /ws -> :5000)
+│   │   ├── pages/              # Login, Dashboard, Room
+│   │   ├── services/           # Axios API, WS URL, and ZIP export helpers
+│   │   └── utils/              # File-extension mapping & cursor palette
+│   ├── vercel.json             # SPA route rewrite for Vercel
+│   └── vite.config.js          # Dev proxy (/api & /ws -> :5000) + chunk splitting
+├── electron/                   # SynQ Desktop App (Host + Collaborator)
+│   ├── fsSandbox.js            # Path-jailed FS scanner, CRUD, and echo-free watcher
+│   ├── preload.cjs             # contextBridge IPC API (window.synqDesktop)
+│   ├── main.js                 # Electron window, dialog, IPC, and ZIP streamer
+│   └── tests/                  # Sandbox security & watcher tests (node --test)
 └── server/                     # Node.js ESM + Express + ws + yjs + pg
     ├── middleware/             # JWT sign/verify + optionalAuth / requireAuth
-    ├── routes/                 # auth.js, rooms.js (incl. snapshots), execute.js
-    ├── services/               # permissions.js, executor.js
-    ├── scripts/                # initDb.js (creates DB + applies schema.sql)
+    ├── routes/                 # auth.js, rooms.js (+delete/share/export), execute.js
+    ├── services/               # permissions.js, executor.js, starterTemplates.js
+    ├── scripts/                # initDb.js (idempotent DB + schema setup)
     ├── tests/                  # Integration & unit tests (node --test)
     ├── schema.sql              # PostgreSQL schema
-    ├── db.js                   # pg Pool + health check
-    ├── wsServer.js             # Unified Yjs WS server + debounced persistence + RBAC
+    ├── wsServer.js             # Unified Yjs WS + RPC relay + RBAC + offline teardown
     ├── app.js                  # Express app factory
     └── index.js                # Single-port HTTP + WS entry point
 ```
@@ -66,9 +76,9 @@ SynQ/
 ### Prerequisites
 - **Node.js 20+** (tested on Node 24)
 - **PostgreSQL 15+** running locally on port `5432`
-- *(For running code)* A free API key from [OnlineCompiler.io](https://api.onlinecompiler.io/compilers/api-keys/) (100,000 free runs/month, no credit card required)
+- *(Optional, for running code)* A free API key from [OnlineCompiler.io](https://api.onlinecompiler.io/compilers/api-keys/)
 
-### 1. Configure Backend (`server/`)
+### 1. Backend (`server/`)
 ```bash
 cd server
 npm install
@@ -84,30 +94,40 @@ CLIENT_URL=http://localhost:5173
 ONLINECOMPILER_API_KEY=your_onlinecompiler_api_key
 ```
 
-Create the `collab_editor` database and tables:
+Initialize PostgreSQL tables and start the backend:
 ```bash
 npm run db:init
-```
-
-Start the backend (serves REST + WebSockets on port `5000`):
-```bash
 npm run dev
 ```
 
-### 2. Run Frontend (`client/`)
+### 2. Web Frontend (`client/`)
 In a second terminal:
 ```bash
 cd client
 npm install
 npm run dev
 ```
+Open `http://localhost:5173`, create an account, and you'll land on the **Rooms Dashboard**.
 
-Open `http://localhost:5173` in two browser tabs, create a room, copy the room link into the second tab, and start typing!
-
-### 3. Run Backend Tests
+### 3. Desktop App (`electron/`) — Required Only to Host a Local Folder
+In a third terminal (with the backend and frontend running):
 ```bash
-cd server
-npm test
+cd electron
+npm install
+npm start
+```
+Sign in inside the SynQ Desktop window, open any room you own, and click **Choose folder on this PC**. Collaborators can then join via the room link from any browser (or SynQ Desktop), edit files directly onto your folder, and download a `.zip` copy.
+
+To package a Windows installer (`.exe`):
+```bash
+cd client && npm run build
+cd ../electron && npm run dist
+```
+
+### 4. Run Tests
+```bash
+cd server && npm test
+cd ../electron && npm test
 ```
 
 ---
@@ -117,34 +137,25 @@ npm test
 | Method & Path | Access | Description |
 |---|---|---|
 | `GET /api/health` | Public | Server & PostgreSQL health check |
-| `POST /api/auth/register` | Public | Create user account (returns JWT) |
+| `POST /api/auth/register` | Public | Register account (returns JWT) |
 | `POST /api/auth/login` | Public | Sign in with email or username |
-| `GET /api/auth/me` | Auth | Fetch current signed-in user |
-| `GET /api/rooms` | Auth | List rooms owned by signed-in user |
-| `POST /api/rooms` | Guest / Auth | Create a room (`default_role: viewer` requires auth) |
-| `GET /api/rooms/:id` | Guest / Auth | Fetch room metadata & caller's effective role |
-| `PATCH /api/rooms/:id` | Owner | Rename room or toggle `default_role` (pushes WS `4001`) |
-| `POST /api/rooms/:id/members` | Owner | Assign `editor` or `viewer` role to a registered user |
-| `GET /api/rooms/:id/snapshots` | Guest / Auth | List room version snapshots |
-| `POST /api/rooms/:id/snapshots` | Editor / Owner | Save a named snapshot |
-| `POST /api/rooms/:id/snapshots/:snapshotId/restore` | Editor / Owner | Restore a snapshot live across connected clients |
+| `GET /api/auth/me` | Auth | Current signed-in user |
+| `GET /api/rooms` | Auth | Returns `ownedRooms` and `sharedRooms` with live `hostOnline` |
+| `POST /api/rooms` | Guest / Auth | Create room (`default_role`: `none`, `viewer`, `editor`) |
+| `GET /api/rooms/:id` | Permitted | Fetch room metadata, caller role, and `hostOnline` (`403` if restricted) |
+| `PATCH /api/rooms/:id` | Owner | Rename room, change `default_role`, or update `host_folder_name` |
+| `DELETE /api/rooms/:id` | Owner | Delete room and disconnect active sockets (WS `4002`) |
+| `POST /api/rooms/:id/members` | Owner | Grant or update a user's `editor`/`viewer` role (WS `4001`) |
+| `DELETE /api/rooms/:id/members/:userId` | Owner | Revoke member access (WS `4001`) |
+| `GET /api/rooms/:id/export` | Permitted | Stream `.zip` download of the host's linked project folder |
+| `POST /api/rooms/:id/export/:exportId` | Owner | Stream host `.zip` archive directly to waiting collaborator |
 | `POST /api/execute` | Editor / Owner | Execute code in OnlineCompiler.io sandbox |
-| `WS /ws/:roomId?token=<jwt>` | Guest / Auth | Yjs CRDT sync & Awareness stream with RBAC guard |
+| `WS /ws/:roomId?token=<jwt>` | Permitted | Yjs Sync (`0`), Awareness (`1`), and Host Control RPC (`100`) |
 
 ---
 
-## Deploying for Free
+## Deployment
 
-1. **PostgreSQL:** Provision a free PostgreSQL database on **Neon**, **Supabase**, or **Render PostgreSQL**. Run `server/schema.sql` against it (or run `npm run db:init` pointing `DATABASE_URL` to your cloud DB).
-2. **Backend (Render / Railway / Fly.io):**
-   - Root directory: `server`
-   - Build command: `npm install`
-   - Start command: `npm start`
-   - Env vars: `DATABASE_URL`, `DATABASE_SSL=true`, `JWT_SECRET`, `ONLINECOMPILER_API_KEY`, `CLIENT_URL=https://your-app.vercel.app`
-3. **Frontend (Vercel / Netlify):**
-   - Root directory: `client`
-   - Build command: `npm run build`
-   - Output directory: `dist`
-   - Env vars:
-     - `VITE_API_URL=https://your-backend.onrender.com`
-     - `VITE_WS_URL=wss://your-backend.onrender.com`
+- **Database:** Free PostgreSQL on **Neon**, **Supabase**, or **Render PostgreSQL**.
+- **Backend (Render Blueprint included in `render.yaml`):** Root `server/`, build `npm install && npm run db:init`, start `npm start`, env `DATABASE_URL`, `DATABASE_SSL=true`, `JWT_SECRET`, `ONLINECOMPILER_API_KEY`, `CLIENT_URL`.
+- **Frontend (Vercel):** Root `client/`, build `npm run build`, output `dist`, env `VITE_API_URL`, `VITE_WS_URL`. SPA rewrite is preconfigured in `client/vercel.json`.
